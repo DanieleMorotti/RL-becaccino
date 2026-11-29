@@ -1,0 +1,7 @@
+.venv/
+runs/
+__pycache__/
+# trained weights are not versioned for now
+web/*.bin
+# private working notes
+NOTES.md

@@ -1,0 +1,138 @@
+# Becaccino RL agent
+
+A self-play reinforcement-learning agent for Becaccino / Maraffone, plus an optional
+decision-time search on top of it. Training and evaluation are Python (PyTorch); `web/` is a local
+version of the game UI that plays against the trained network. Nothing in `src/` is touched.
+
+## Results
+
+All numbers are on **duplicate deals**: every deal is played twice with the same cards, once with
+each side holding them, so card luck mostly cancels. "Margin" is hand points won minus hand points
+lost (a hand is worth 11), with a 95% interval.
+
+| Match-up | Margin per hand | Matches to 31 won | Deals |
+|---|---|---|---|
+| Network vs current TS bot (500 iterations) | +1.28 ± 0.21 | 72% | 300 |
+| Network + search vs current TS bot | +1.30 ± 0.26 | 74% | 200 |
+| Network + search without opponent modelling (`beta=0`) vs current TS bot | +1.62 ± 0.27 | 79% | 200 |
+| Network + search vs network | +0.74 ± 0.19 | 64% | 200 |
+| Network vs rule-based heuristic | +2.00 ± 0.04 | 85% | 8000 |
+| Network vs itself at iteration 500 | +0.22 ± 0.03 | 55% | 8000 |
+| Network vs itself at iteration 1000 | +0.05 ± 0.03 | 51% | 8000 |
+
+"Network" is `runs/v2/ckpt_01200.pt` playing its most likely move, with no search. Match win
+rates are bootstrapped from the hands played.
+
+Two things to read from this:
+- The network alone beats the current bot clearly, and it answers instantly (one forward pass of
+  a 2.2 M-parameter MLP).
+- Search beats the network head to head, but **that gain does not carry over against the TS bot**.
+  The search assumes everyone at the table plays like the network; that is exactly true against
+  itself and wrong against a different player. Turning off the part that infers hidden cards from
+  how the others played (`beta=0`) looks better against the TS bot, but at 200 deals the
+  difference from the default (+0.32) is within noise. See "Limits".
+
+The network was trained for 1200 iterations (9.8 M self-play hands). `EXPERIMENTS.md` has the
+full log of what was tried and measured.
+
+## Play in the web UI
+
+`rl/web/` is a local-only version of the game against the bots. It reuses the app's own screens,
+engine and card images from `src/` and `public/` without changing them, and replaces the MCTS
+bot with the network, which runs in the browser (a few milliseconds per move, no Python, no Firebase).
+
+```bash
+# from the repo root, Node 20 or newer
+npx vite -c rl/web/vite.config.ts
+# open http://localhost:3001            (add ?bot=mcts to play the original bot instead)
+```
+
+The weights (`rl/web/becaccino-rl.bin`, 4.3 MB) are not versioned: export them from a trained
+checkpoint before starting the web UI, and verify them against the Python network:
+
+```bash
+cd rl
+.venv/bin/python scripts/export_web.py runs/v2/latest.pt
+.venv/bin/python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
+```
+
+The web bot is the plain network: no search, and it never says a call word.
+
+## Setup
+
+```bash
+cd rl
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+# the TypeScript bot bridge also needs `npm install` at the repo root
+```
+
+## Use
+
+```bash
+# play in the terminal: you are South, partner and opponents are the bot
+.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt            # raw network
+.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt --search   # with search, slower
+.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt --hint     # shows the bot's move for your seat
+
+# train (resumable)
+.venv/bin/python -m becaccino.train --run v3 --iters 1200
+.venv/bin/python -m becaccino.train --run v3b --iters 2000 --resume runs/v2/latest.pt --lr 1e-4 --ent 0.005
+
+# evaluate any two agents head to head
+.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y heuristic --deals 8000
+.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y ts:500 --deals 300 --chunk 60
+.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt:search:k=128,pool=2048 --y runs/v2/latest.pt --deals 200 --chunk 50
+
+# check the Python simulator against the real TypeScript engine
+../node_modules/.bin/tsx bridge/gen_games.ts 3000 > /tmp/games.jsonl && .venv/bin/python scripts/check_rules.py /tmp/games.jsonl
+```
+
+Agent specs for `evaluate`: `random`, `heuristic`, `ts[:iterations]` (the repo's current bot, run
+through Node), `ckpt.pt`, `ckpt.pt:sample`, `ckpt.pt:search[:k=..,pool=..,z=..]`.
+
+## How it works
+
+**Simulator** (`becaccino/venv.py`). Thousands of hands advance in lockstep as PyTorch tensors
+on CPU or GPU (`--device auto|cuda|mps|cpu`, default auto). Rules were checked card for card against
+`src/lib/becaccinoEngine.ts` on 3000 random hands: turn order, legal moves, trick winners, thirds
+of a point, last-trick bonus, rounding.
+
+**What the agent sees.** Only public information plus its own hand: for each of the 40 cards,
+whether it is in hand, legal, unseen, who played it, in which trick and position, whether it won;
+plus lead suit, known voids, running score, who chose the briscola. Seats are relative to the
+player and the deck is rotated so the briscola is always suit 0, so the network never has to learn
+the same thing four times.
+
+**Training** (`becaccino/train.py`). PPO in pure self-play: one network plays all four seats.
+- The **critic sees all four hands** during training (it is not used when playing), which makes
+  the learning signal far less noisy than a critic limited to one player's view.
+- Reward is the hand-point difference between the teams, paid out trick by trick.
+- An auxiliary head predicts **who holds each unseen card**. It costs nothing and is what makes
+  the search below work.
+- The briscola choice is learned too: the network scores the hand under each of the four suits.
+
+**Search** (`becaccino/search.py`). At each decision:
+1. sample 2048 possible deals of the unseen cards, consistent with known voids, guided by the
+   network's own card-location guesses;
+2. weight each by how likely the network would have played the cards actually seen so far, and
+   resample 128;
+3. for each legal card, play the hand to the end in all 128 deals with the network playing every seat;
+4. switch away from the network's own choice only when another card is better by two standard errors.
+
+Step 4 matters: without the significance test the search made the agent *worse*, because averaging
+over sampled deals overrates cards that only work when you know where everything is.
+
+## Limits and assumptions
+
+- **No calls.** "Busso", "striscio", "volo" are not modelled: the agent neither says nor listens
+  to them. The engine does not enforce them and the current bot only uses them as partner hints.
+- **Hand points, not match points.** The agent maximises the expected point difference of the
+  current hand. It does not play differently at 28-30 than at 0-0.
+- **No maraffa bonus**, because the engine has none.
+- **Trained only against itself.** It has never met a human. Its partner conventions are its own,
+  so with a human partner it may be weaker than these numbers suggest.
+- **Search is tuned to the network's own style.** It reads the other players' cards as if they
+  chose them the way the network would, and plays hands out the same way. Against a player with
+  different habits (the TS bot, a human) those inferences can mislead; so far search has only
+  been shown to help against the network itself.
+- Strength against people is unmeasured. The only outside reference is the repo's current bot.

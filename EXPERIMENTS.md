@@ -1,0 +1,98 @@
+# Becaccino RL: experiment log
+
+Each entry gives what was run, the exact command or script, and the result, so it can be repeated. Add new entries at the bottom. All paths are relative to `rl/`; commands use the Python of the virtual environment described in `README.md`.
+
+## Evaluation protocol (shared by all entries)
+
+- **Duplicate deals:** every deal is played twice with the same cards and the same briscola chooser, once with each side holding them (`becaccino/arena.py`). Card luck mostly cancels, so a few hundred deals already separate two agents.
+- **Main metric:** margin per hand = hand points won minus hand points lost by agent X (a hand is worth 11 points), reported as mean ± 1.96 standard errors over deals. A margin of +1.0 means 6.0 against 5.0 points per hand.
+- **Match win rate:** matches to 31 points, bootstrapped from the hands played (`arena.match_win_rate`). It is a reading aid, not an independent measurement.
+- **Reference opponents:**
+  - `heuristic`: a rule-based player (`becaccino/agents.py`), fast enough for thousands of deals. Against random play it scores +3.94 ± 0.08.
+  - `ts:500`: the app's MCTS bot (`src/lib/bot`, 500 simulations per move, with its own call words between partners), run in its real TypeScript code through `bridge/bot_server.ts`. Slow, so a few hundred deals per comparison. Against `heuristic` it is roughly level (heuristic −0.35 ± 0.86 on only 20 deals).
+  - earlier checkpoints of the same run, to measure progress within a run.
+- **Command:** `python -m becaccino.evaluate --x SPEC --y SPEC --deals N [--chunk C] [--seed S]`. Agent specs are listed in `README.md`.
+- **Caveat:** there is no human benchmark. All strength claims are relative to the opponents above.
+
+## Game and simulator
+
+| Item | Choice | Where |
+|---|---|---|
+| Rules | 40 cards, 4 players in 2 teams, chooser names the briscola and leads, follow suit if able, last trick +1 point, 11 points per hand, no maraffa bonus | same as `src/lib/becaccinoEngine.ts` |
+| Simulator | all hands of a batch advance in lockstep as PyTorch tensors; the deck is rotated so the briscola is always suit 0 | `becaccino/venv.py` |
+| Rule check | 3000 random hands played by the TypeScript engine and replayed in the simulator: turn order, legal cards, trick winners, thirds of a point and hand points identical | `bridge/gen_games.ts`, `scripts/check_rules.py` |
+| Not modelled | call words (busso, striscio, volo): the agent neither says nor hears them; match score: the agent maximises the point difference of the current hand only | — |
+
+## Experiments
+
+### E1 — PPO self-play with an all-hands critic (`runs/v2`) — current network
+
+- **Observation** (1091 values, own hand and public history only): 26 features for each of the 40 cards (in hand, legal, unseen, who played it, trick and position, won the trick, on the table, currently winning, share of higher unseen cards of the suit) plus 51 global ones (lead suit, position, trick number, chooser, known voids, running points, cards left per suit). Seats are relative to the player.
+- **Model** (`becaccino/nets.py`): residual MLP, 512 wide, 3 blocks, 2.2M parameters. Heads: card (40), briscola (one score per candidate suit, each evaluated in its own rotated frame), and an auxiliary head that predicts which other player holds each unseen card.
+- **Critic:** same trunk, but it also sees the three hidden hands. Used in training only.
+- **Training** (`python -m becaccino.train --run v2 --iters 1200`):
+  - one network plays all four seats; 8192 hands per iteration, 9.8M hands in total.
+  - PPO, 2 epochs, minibatch 16384, clip 0.2, learning rate 3e-4 → 3e-5, entropy bonus 0.02 → 0.003, GAE λ 0.8 with no discounting.
+  - reward: point difference between the teams, paid trick by trick, with the rounding to whole points added at the end of the hand.
+  - forced moves (one legal card) are excluded from the policy loss; hidden-hand loss weight 0.3; briscola loss weight 0.1.
+- **Margin against `heuristic` during training** (4000 deals each, ± 0.06):
+
+| Iteration | 1 | 25 | 50 | 100 | 200 | 300 | 500 | 800 | 1000 | 1200 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Margin | −3.57 | +1.14 | +1.41 | +1.62 | +1.75 | +1.81 | +1.87 | +1.95 | +2.03 | +2.03 |
+
+- **Checkpoint against checkpoint** (4000–8000 deals): 200 vs 100 +0.29 ± 0.05; 300 vs 200 +0.14 ± 0.05; 500 vs 400 +0.07 ± 0.04; 1200 vs 500 +0.22 ± 0.03; 1200 vs 1000 +0.05 ± 0.03.
+- **Against the MCTS bot `ts:500`:**
+
+| Checkpoint | Margin | Matches to 31 won | Deals |
+|---|---|---|---|
+| iteration 100 | +0.70 ± 0.33 | — | 120 |
+| iteration 500 | +1.33 ± 0.20 | — | 240 |
+| iteration 1200 | +1.28 ± 0.21 | 72% | 300 |
+
+- **Final checkpoint against `heuristic`:** +2.00 ± 0.04 over 8000 deals, 85% of matches.
+- **Hidden-hand head:** an otherwise identical run without it reached +1.57 at iteration 100 against +1.62 with it (± 0.06 each). No cost to the policy; the search in S1 depends on it.
+- **Mixed precision** gave no speed-up and was not used.
+
+**Conclusion:** the plain network beats the MCTS bot by about 1.3 points per hand. Against its own earlier versions it kept improving to the end, but from iteration 500 to 1200 the gain against the MCTS bot is not visible (+1.33 → +1.28): later self-play made it better against its own style rather than against a different player. The curve is flat over the last 200 iterations, but the learning rate is close to its floor there, so this does not separate "the method is exhausted" from "the schedule ended".
+
+### S1 — Decision-time search on top of E1 (`becaccino/search.py`) — beats the network itself, no gain shown against the MCTS bot
+
+**Method:** at each decision, sample deals of the unseen cards that respect the known voids; weight each by the probability that the network would have played the cards seen so far (exponent `beta`); resample K of them; for each legal card play the hand out in all K deals with the network in every seat; play another card than the network's own only if it is better by `z` standard errors on the paired difference.
+
+**Development, on an early checkpoint (iteration 100), search against the same network without search:**
+
+| Variant | Margin | Changed moves |
+|---|---|---|
+| critic value one card ahead, K = 32 | −0.40 ± 0.19 | — |
+| play-outs, K = 32, best average wins | −0.56 ± 0.28 | 48% |
+| same with `beta` 0.5 | −0.69 ± 0.28 | 48% |
+| play-outs + paired test (`z` 2), K = 256 | +0.44 ± 0.27 | — |
+| + deals proposed from the hidden-hand head, 2048 sampled → 128 kept | +0.96 ± 0.30 | 11.6% |
+
+- **Diagnostics with the true hidden hands** (not a playable agent): play-outs +3.06 ± 0.21, so the machinery is right; critic one card ahead +0.19 ± 0.26, so the critic is too noisy to rank cards.
+- **Why the first versions lost:** with K = 32 only 4–6 sampled deals carried real weight, and the best average over a handful of deals overrates cards that only work in those deals.
+- **Effective sample size** out of 128, middle of the hand: 4–18 with uniform proposals, 6–26 with proposals from the hidden-hand head; with 2048 → 128 resampling about 90.
+
+**Final network (iteration 1200), K = 128 from 2048, `z` 2:**
+
+| Match-up | Margin | Matches to 31 won | Changed moves | Deals |
+|---|---|---|---|---|
+| search vs network | +0.74 ± 0.19 | 64% | 8.3% | 200 |
+| search vs `ts:500` | +1.30 ± 0.26 | 74% | 8.5% | 200 |
+| search with `beta` 0 vs `ts:500` (same deals) | +1.62 ± 0.27 | 79% | 7.5% | 200 |
+| network vs `ts:500` (from E1) | +1.28 ± 0.21 | 72% | — | 300 |
+
+Commands: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt:search:k=128,pool=2048 --y runs/v2/ckpt_01200.pt --deals 200 --chunk 50`; against the MCTS bot `--y ts:500 --seed 777`, and `beta=0` added to the search options.
+
+**Conclusion:** a one-move look-ahead finds better cards than the network in about 8% of its decisions, so the network is not yet playing as well as it could. But the gain is tied to the assumption that every player behaves like the network: against the MCTS bot the default search is no better than the network alone. Dropping the inference from the others' play (`beta` 0) looks better there, but +0.32 at 200 deals is within noise. Search is kept as an option of the Python tools; it is not in the web UI.
+
+### W1 — Network in the browser (`web/`)
+
+- **Export** (`scripts/export_web.py`): trunk, card head and briscola head as float16, 4.3 MB; the hidden-hand head is left out.
+- **Runtime** (`web/rlBot.ts`): the observation encoder and the forward pass in plain TypeScript, a few milliseconds per move, no search.
+- **Check against Python** (`scripts/check_web_export.py`, positions reached by sampling from the policy): 9025 decisions over 300 hands, 1 different card (a near-tie from the float16 rounding); a second run of 3021 decisions, 0 different.
+- **Check through the real engine:** six full matches to 31 played with `src/lib/becaccinoEngine.ts`, network pair against MCTS pair: 5 wins, 197–166 points.
+- **UI:** `web/` is a local-only version of the app's game against bots. It imports the app's screens, engine and assets unchanged and routes the bots' decisions to the network (`?bot=mcts` for the original bot).
+
+**Conclusion:** the web bot plays the same cards as the Python network. The weights file is not versioned.
