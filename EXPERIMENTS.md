@@ -96,3 +96,28 @@ Commands: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt:search:k=128,p
 - **UI:** `web/` is a local-only version of the app's game against bots. It imports the app's screens, engine and assets unchanged and routes the bots' decisions to the network (`?bot=mcts` for the original bot).
 
 **Conclusion:** the web bot plays the same cards as the Python network. The weights file is not versioned.
+
+### E2 — Quarter-size policy (`runs/e2_small`) — slightly weaker than E1 head to head, level against the MCTS bot
+
+- **Change from E1:** policy 256 wide, 2 blocks (0.59M parameters instead of 2.2M). The critic stays at 512 × 3, so only the policy size differs. Same number of hands and same schedule.
+- **Command:** `python -m becaccino.train --run e2_small --iters 1200 --width 256 --blocks 2 --critic-width 512 --critic-blocks 3`. The run was stopped at iteration 600 and continued with `--resume runs/e2_small/ckpt_00600.pt`; checkpoints hold the optimizer state, so the continuation is exact.
+- **Margin against `heuristic` during training** (4000 deals each, ± 0.06):
+
+| Iteration | 25 | 50 | 100 | 200 | 300 | 500 | 800 | 1000 | 1200 |
+|---|---|---|---|---|---|---|---|---|---|
+| E2 (256 × 2) | +1.02 | +1.35 | +1.53 | +1.71 | +1.79 | +1.83 | +1.93 | +1.93 | +1.94 |
+| E1 (512 × 3) | +1.14 | +1.41 | +1.62 | +1.75 | +1.81 | +1.87 | +1.95 | +2.03 | +2.03 |
+
+- **Final comparisons** (8000 duplicate deals unless noted, `--seed 4242`):
+
+| Match-up | E2 | E1 |
+|---|---|---|
+| E2 vs E1, both at iteration 600 | −0.11 ± 0.03 | — |
+| E2 vs E1, both at iteration 1200 | −0.13 ± 0.03 (48% of matches) | — |
+| iteration 1200 vs `heuristic` | +1.91 ± 0.04 | +2.00 ± 0.04 |
+| iteration 1200 vs own iteration 600 | +0.15 ± 0.03 | +0.16 ± 0.03 |
+| iteration 1200 vs `ts:500` (300 deals, `--seed 777`, same deals for both) | +1.45 ± 0.20 (74%) | +1.28 ± 0.21 (72%) |
+
+- **Cost:** computing time per iteration is about 30% lower than E1, not 75%: simulating the hands and the critic do not shrink with the policy.
+
+**Conclusion:** a policy four times smaller loses 0.13 points per hand against E1 and scores 0.09 less against the heuristic, and the gap is the same at half and at full training, so more hands at this schedule were not closing it. Against the MCTS bot no difference is visible at 300 deals. Size has a small but real effect in self-play terms; with only 30% of the training cost saved, 512 × 3 stays the working size.

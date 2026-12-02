@@ -76,8 +76,11 @@ class Critic(nn.Module):
         return self.head(self.trunk(torch.cat([obs, extra], dim=-1))).squeeze(-1)
 
 
-def save_checkpoint(path, actor: Actor, critic: Critic | None = None, **meta):
+def save_checkpoint(path, actor: Actor, critic: Critic | None = None, optim: dict | None = None, **meta):
+    """`optim` holds the optimizers' state dicts, so that a resumed run continues exactly."""
     payload = {"actor": actor.state_dict(), "actor_cfg": actor.cfg, "meta": meta}
+    if optim is not None:
+        payload["optim"] = optim
     if critic is not None:
         payload["critic"] = critic.state_dict()
         payload["critic_cfg"] = critic.cfg

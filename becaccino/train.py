@@ -46,11 +46,17 @@ def parse_args():
     p.add_argument("--aux", type=float, default=0.3, help="weight of the hidden-hand prediction loss")
     p.add_argument("--width", type=int, default=512)
     p.add_argument("--blocks", type=int, default=3)
+    p.add_argument("--critic-width", type=int, default=0, help="0 = same as --width")
+    p.add_argument("--critic-blocks", type=int, default=0, help="0 = same as --blocks")
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-deals", type=int, default=4000)
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--resume", default=None)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = library default)")
+    p.add_argument("--duty", type=float, default=1.0,
+                   help="fraction of the time spent computing; below 1 the trainer pauses after every "
+                        "iteration so the machine stays usable for other work")
     return p.parse_args()
 
 
@@ -193,13 +199,15 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
 def main():
     args = parse_args()
     torch.manual_seed(args.seed)
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
     dev = pick_device(args.device)
     run_dir = Path(__file__).resolve().parents[1] / "runs" / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
 
     actor = Actor(args.width, args.blocks).to(dev)
-    critic = Critic(args.width, args.blocks).to(dev)
+    critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks).to(dev)
     start_iter = 0
     if args.resume:
         payload = torch.load(args.resume, map_location=dev, weights_only=False)
@@ -208,6 +216,11 @@ def main():
         start_iter = payload["meta"].get("iter", 0)
     opt_a = torch.optim.Adam(actor.parameters(), lr=args.lr, eps=1e-5)
     opt_c = torch.optim.Adam(critic.parameters(), lr=args.lr, eps=1e-5)
+    if args.resume and "optim" in payload:
+        opt_a.load_state_dict(payload["optim"]["actor"])
+        opt_c.load_state_dict(payload["optim"]["critic"])
+    elif args.resume:
+        print("warning: checkpoint has no optimizer state, the optimizers start fresh", flush=True)
     env = VecEnv(args.envs, device=dev, seed=args.seed)
     heuristic = HeuristicAgent()
     log_path = run_dir / "log.jsonl"
@@ -216,6 +229,7 @@ def main():
           f"{sum(p.numel() for p in actor.parameters()):,}", flush=True)
 
     for it in range(start_iter, args.iters):
+        t_iter = time.time()
         frac = it / max(1, args.iters - 1)
         lr = args.lr_final + 0.5 * (args.lr - args.lr_final) * (1 + math.cos(math.pi * frac))
         ent_coef = args.ent + (args.ent_final - args.ent) * frac
@@ -242,8 +256,11 @@ def main():
         with open(log_path, "a") as f:
             f.write(json.dumps(row) + "\n")
         if (it + 1) % args.save_every == 0 or it + 1 == args.iters:
-            save_checkpoint(run_dir / f"ckpt_{it + 1:05d}.pt", actor, critic, iter=it + 1)
-            save_checkpoint(run_dir / "latest.pt", actor, critic, iter=it + 1)
+            optim = {"actor": opt_a.state_dict(), "critic": opt_c.state_dict()}
+            save_checkpoint(run_dir / f"ckpt_{it + 1:05d}.pt", actor, critic, optim, iter=it + 1)
+            save_checkpoint(run_dir / "latest.pt", actor, critic, optim, iter=it + 1)
+        if args.duty < 1.0:
+            time.sleep((time.time() - t_iter) * (1.0 - args.duty) / max(args.duty, 0.05))
 
 
 if __name__ == "__main__":
