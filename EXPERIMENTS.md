@@ -121,3 +121,48 @@ Commands: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt:search:k=128,p
 - **Cost:** computing time per iteration is about 30% lower than E1, not 75%: simulating the hands and the critic do not shrink with the policy.
 
 **Conclusion:** a policy four times smaller loses 0.13 points per hand against E1 and scores 0.09 less against the heuristic, and the gap is the same at half and at full training, so more hands at this schedule were not closing it. Against the MCTS bot no difference is visible at 300 deals. Size has a small but real effect in self-play terms; with only 30% of the training cost saved, 512 × 3 stays the working size.
+
+### E3 — Slower learning-rate decay (`runs/e3_lr`) — no difference from E1
+
+- **Change from E1:** the learning rate decays from 3e-4 to 1.5e-4 instead of 3e-5. Everything else is the same.
+- **Command:** `python -m becaccino.train --run e3_lr --iters 1200 --lr-final 1.5e-4`
+- **Margin against `heuristic` during training** (4000 deals each, ± 0.06):
+
+| Iteration | 100 | 200 | 300 | 500 | 800 | 1000 | 1200 |
+|---|---|---|---|---|---|---|---|
+| E3 | +1.60 | +1.77 | +1.83 | +1.88 | +1.93 | +1.97 | +1.96 |
+| E1 | +1.62 | +1.75 | +1.81 | +1.87 | +1.95 | +2.03 | +2.03 |
+
+- **Final comparisons** (8000 duplicate deals unless noted, `--seed 4242`):
+
+| Match-up | E3 | E1 |
+|---|---|---|
+| E3 vs E1, both at iteration 600 | −0.03 ± 0.03 | — |
+| E3 vs E1, both at iteration 1200 | −0.03 ± 0.03 (50% of matches) | — |
+| iteration 1200 vs `heuristic` | +1.95 ± 0.04 | +2.00 ± 0.04 |
+| iteration 1200 vs own iteration 1000 | +0.03 ± 0.03 | +0.05 ± 0.03 |
+| iteration 1200 vs `ts:500` (300 deals, `--seed 777`, same deals for both) | +1.52 ± 0.22 (76%) | +1.28 ± 0.21 (72%) |
+
+**Conclusion:** keeping the learning rate five times higher at the end changes nothing: the two networks are level head to head at half and at full training, and both curves flatten in the same place. The plateau of E1 is not an effect of the learning rate reaching its floor. The entropy bonus still decays to the same value in both runs and was not varied. With this method, about 10M hands get what there is to get; further progress has to come from a different training signal, not from a longer or differently scheduled run.
+
+### B1 — Look-ahead on the real deal as an extra training loss (`runs/b1_lookahead`) — worse than E1
+
+**Idea:** S1 shows that one move of look-ahead finds better cards than the network. In self-play the real deal is known, and it is one fair draw from the deals the player could be facing. So at a sample of decisions every legal card is played out on the real deal, with the network's preferred card in every seat afterwards (`lookahead_values` in `becaccino/train.py`). Averaged over many hands these results are the quantity the search estimates from sampled deals. The network itself still sees only its own cards.
+
+- **Check of the values:** a player that picks the best such card on the real deal (it sees the hidden hands, so it is a diagnostic, not a player) beats E1 by +3.16 ± 0.12 over 500 deals, in line with the same diagnostic in S1.
+- **Cost:** look-ahead at 4 decisions per hand adds about 70% to the time of an iteration. Each of those decisions is judged on one deal, where the search uses 128.
+- **Training:** E1's final network, fine-tuned for 300 iterations with the PPO loss plus the expected look-ahead result of the policy over the legal cards, differentiated directly. Constant learning rate 1e-4, entropy bonus 0.003.
+- **Command:** `python -m becaccino.train --run b1_lookahead --iters 300 --cf 4 --init runs/v2/ckpt_01200.pt --eval-vs runs/v2/ckpt_01200.pt --lr 1e-4 --lr-final 1e-4 --ent 0.003 --ent-final 0.003`
+- **Control (`runs/b1_control`):** the same command without `--cf`, 150 iterations.
+- **Margin against E1's final network during the fine-tune** (4000 deals each, ± 0.04):
+
+| Iteration | 1 | 50 | 100 | 150 | 200 | 250 | 300 |
+|---|---|---|---|---|---|---|---|
+| B1, with look-ahead | −0.03 | −0.06 | −0.13 | −0.14 | −0.11 | −0.13 | −0.16 |
+| control, without | −0.02 | −0.06 | −0.05 | −0.02 | — | — | — |
+
+- **Against `heuristic`:** B1 between +1.87 and +1.98 after iteration 25; control between +1.99 and +2.02 (E1 +2.03 on the same deals).
+- **Cards on fresh hands, judged by the look-ahead itself** (96k decisions of E1's self-play, result of the network's card minus result of E1's card): B1 at iteration 100 −0.009 ± 0.005 points per decision; E3's final network, as a reference of equal strength, −0.009 ± 0.005. On the hands of each update B1's policy had gained +0.025 per decision.
+
+**Conclusion:** the look-ahead values are right, but used as an extra loss they made the network about 0.1 points per hand worse, with no recovery in 300 iterations; restarting from the checkpoint accounts for at most 0.05 of that. The updates followed the results of single deals: better on the hands just played, no better on fresh ones. A changed card is worth about half a point on average, and the result of one deal varies by about two, so a label from a single deal needs far more averaging than this setup gives it.
+

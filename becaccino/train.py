@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from .agents import HeuristicAgent, NNAgent, trump_candidates
 from .arena import play_duplicate
 from .device import pick_device
-from .nets import Actor, Critic, save_checkpoint
+from .nets import Actor, Critic, load_checkpoint, save_checkpoint
 from .venv import ACTOR_DIM, CRITIC_EXTRA, VecEnv
 
 
@@ -52,6 +52,13 @@ def parse_args():
     p.add_argument("--eval-deals", type=int, default=4000)
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--resume", default=None)
+    p.add_argument("--init", default=None,
+                   help="start from the weights of this checkpoint, with a fresh schedule and optimizer")
+    p.add_argument("--cf", type=float, default=0.0,
+                   help="look-ahead targets: expected number of decisions per hand at which every legal "
+                        "card is played out to the end of the hand (0 = off)")
+    p.add_argument("--cf-coef", type=float, default=1.0, help="weight of the look-ahead loss")
+    p.add_argument("--eval-vs", default=None, help="checkpoint to play against at every evaluation")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = library default)")
     p.add_argument("--duty", type=float, default=1.0,
@@ -61,7 +68,34 @@ def parse_args():
 
 
 @torch.no_grad()
-def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float):
+def lookahead_values(env: VecEnv, rows: torch.Tensor, legal: torch.Tensor, actor: Actor) -> torch.Tensor:
+    """Result of every legal card for the envs in `rows`, on the deal as it really is.
+
+    Each legal card is played and the hand is finished with the network's preferred card in
+    every seat.  Returns [R, 40]: hand points won minus lost by the player to move, 0 for
+    illegal cards.  The real deal is one draw from what the player could be facing, so over
+    many hands these values average to the same quantity the decision-time search estimates
+    from sampled deals, at a small fraction of the cost.
+    """
+    r_idx, cards = legal.nonzero(as_tuple=True)
+    sim = env.select(rows[r_idx])
+    sign = 1.0 - 2.0 * (sim.cur % 2).float()
+    sim.step(cards)
+    while not sim.done:
+        o, _, lg = sim.observe()
+        act = lg.float().argmax(1)
+        free = (lg.sum(1) > 1).nonzero().flatten()
+        if free.numel():
+            act[free] = actor(o[free], lg[free]).argmax(1)
+        sim.step(act)
+    pts = sim.points().float()
+    q = torch.zeros(rows.numel(), 40, device=env.device)
+    q[r_idx, cards] = sign * (pts[:, 0] - pts[:, 1])
+    return q
+
+
+@torch.no_grad()
+def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0.0):
     n, dev = env.N, env.device
     env.reset()
 
@@ -86,11 +120,19 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float):
     sign_b = torch.empty(40, n, device=dev)
     rew_b = torch.empty(40, n, device=dev)
     v0_b[40] = 0.0
+    cf_idx, cf_q, cf_p0 = [], [], []
+    cf_pick = torch.rand(40, n, generator=env.gen, device=dev) < cf / 40.0 if cf > 0 else None
     for t in range(40):
         obs, extra, legal = env.observe()
         logits = actor(obs, legal)
         logp_all = logits.log_softmax(-1)
         action = torch.multinomial(logp_all.exp(), 1, generator=env.gen).squeeze(1)
+        if cf_pick is not None:
+            rows = (cf_pick[t] & (legal.sum(1) > 1)).nonzero().flatten()
+            if rows.numel():
+                cf_idx.append(t * n + rows)
+                cf_q.append(lookahead_values(env, rows, legal[rows], actor))
+                cf_p0.append(logp_all[rows].exp())
         sign = 1.0 - 2.0 * (env.cur % 2).float()
         obs_b[t], extra_b[t], legal_b[t], act_b[t] = obs, extra, legal, action
         logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1)
@@ -119,6 +161,8 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float):
         "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(sign_b * v0_b[:40]),
         "t_obs": cand_actor, "t_action": t_action, "t_logp": t_logp, "t_adv": t_adv,
     }
+    if cf_idx:
+        batch["cf_idx"], batch["cf_q"], batch["cf_p0"] = torch.cat(cf_idx), torch.cat(cf_q), torch.cat(cf_p0)
     stats = {"points0": pts[:, 0].mean().item(), "chooser_points": (pts[:, 0] * (chooser_sign > 0) + pts[:, 1] * (chooser_sign < 0)).mean().item()}
     return batch, stats
 
@@ -133,6 +177,9 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
     t_adv = batch["t_adv"]
     t_adv = (t_adv - t_adv.mean()) / (t_adv.std() + 1e-8)
     logs = {"pi_loss": 0.0, "v_loss": 0.0, "entropy": 0.0, "kl": 0.0, "clipfrac": 0.0, "belief_nll": 0.0}
+    n_cf = batch["cf_idx"].numel() if "cf_idx" in batch else 0
+    if n_cf:
+        logs["cf_gain"] = 0.0
     steps = 0
     for _ in range(args.epochs):
         # forced moves (a single legal card) carry no policy gradient: the actor skips them
@@ -143,9 +190,26 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
         n_mb = math.ceil(n_samples / args.minibatch)
         t_chunk = math.ceil(n_trump / n_mb)
         a_chunk = math.ceil(perm_a.numel() / n_mb)
+        cf_perm = torch.randperm(n_cf, device=dev)
+        cf_chunk = math.ceil(n_cf / n_mb)
         for i in range(n_mb):
             idx = perm_a[i * a_chunk:(i + 1) * a_chunk]
+            n_pg = idx.numel()
+            cf_sel = cf_perm[i * cf_chunk:(i + 1) * cf_chunk]
+            if cf_sel.numel():  # the look-ahead positions go through the network in the same pass
+                idx = torch.cat([idx, batch["cf_idx"][cf_sel]])
             logits, belief = actor.policy_and_belief(batch["obs"][idx], batch["legal"][idx])
+            cf_loss = logits.sum() * 0.0
+            if cf_sel.numel():
+                # every legal card has a measured result, so the expected result of the policy
+                # is differentiated directly: no sampled action, no critic
+                cf_p = logits[n_pg:].softmax(-1)
+                cf_q = batch["cf_q"][cf_sel]
+                cf_now = (cf_p * cf_q).sum(-1)
+                cf_loss = -cf_now.mean()
+                # points per decision gained on these deals since the hands were played
+                logs["cf_gain"] += (cf_now.detach() - (batch["cf_p0"][cf_sel] * cf_q).sum(-1)).mean().item()
+                idx, logits, belief = idx[:n_pg], logits[:n_pg], belief[:n_pg]
             logp_all = logits.log_softmax(-1)
             # auxiliary task: predict which other player holds each card that is still hidden
             holder = batch["extra"][idx].view(-1, 40, 3)
@@ -168,7 +232,7 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
             t_entropy = -(t_logp_all.exp() * t_logp_all).sum(-1).mean()
 
             loss = (pi_loss - ent_coef * entropy + 0.1 * (t_loss - ent_coef * t_entropy)
-                    + args.aux * aux_loss)
+                    + args.aux * aux_loss + args.cf_coef * cf_loss)
             opt_a.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
@@ -209,10 +273,11 @@ def main():
     actor = Actor(args.width, args.blocks).to(dev)
     critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks).to(dev)
     start_iter = 0
-    if args.resume:
-        payload = torch.load(args.resume, map_location=dev, weights_only=False)
+    if args.resume or args.init:
+        payload = torch.load(args.resume or args.init, map_location=dev, weights_only=False)
         actor.load_state_dict(payload["actor"], strict=False)
         critic.load_state_dict(payload["critic"])
+    if args.resume:
         start_iter = payload["meta"].get("iter", 0)
     opt_a = torch.optim.Adam(actor.parameters(), lr=args.lr, eps=1e-5)
     opt_c = torch.optim.Adam(critic.parameters(), lr=args.lr, eps=1e-5)
@@ -223,6 +288,7 @@ def main():
         print("warning: checkpoint has no optimizer state, the optimizers start fresh", flush=True)
     env = VecEnv(args.envs, device=dev, seed=args.seed)
     heuristic = HeuristicAgent()
+    rival = NNAgent(load_checkpoint(args.eval_vs, dev), greedy=True) if args.eval_vs else None
     log_path = run_dir / "log.jsonl"
     t0 = time.time()
     print(f"run={args.run} device={dev} envs={args.envs} actor_params="
@@ -238,7 +304,7 @@ def main():
                 group["lr"] = lr
 
         actor.eval(); critic.eval()
-        batch, stats = collect(env, actor, critic, args.lam)
+        batch, stats = collect(env, actor, critic, args.lam, args.cf)
         actor.train(); critic.train()
         logs = ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef)
         del batch
@@ -250,9 +316,15 @@ def main():
             res = play_duplicate(NNAgent(actor, greedy=True), heuristic, args.eval_deals, device=dev, seed=12345)
             row["vs_heuristic"] = res["margin"]
             row["vs_heuristic_se"] = res["se"]
-            print(f"it {it + 1:5d} | {row['time'] / 60:6.1f} min | {(it + 1) * args.envs / 1e6:6.2f}M hands | "
-                  f"ent {logs['entropy']:.3f} | belief {logs['belief_nll']:.3f} | EV {logs['explained_var']:.3f} | kl {logs['kl']:.4f} | "
-                  f"vs heuristic {res['margin']:+.2f} ± {1.96 * res['se']:.2f}", flush=True)
+            line = (f"it {it + 1:5d} | {row['time'] / 60:6.1f} min | {(it + 1) * args.envs / 1e6:6.2f}M hands | "
+                    f"ent {logs['entropy']:.3f} | belief {logs['belief_nll']:.3f} | EV {logs['explained_var']:.3f} | kl {logs['kl']:.4f} | "
+                    f"vs heuristic {res['margin']:+.2f} ± {1.96 * res['se']:.2f}")
+            if rival is not None:
+                res = play_duplicate(NNAgent(actor, greedy=True), rival, args.eval_deals, device=dev, seed=12345)
+                row["vs_rival"] = res["margin"]
+                row["vs_rival_se"] = res["se"]
+                line += f" | vs {Path(args.eval_vs).parent.name}/{Path(args.eval_vs).stem} {res['margin']:+.2f} ± {1.96 * res['se']:.2f}"
+            print(line, flush=True)
         with open(log_path, "a") as f:
             f.write(json.dumps(row) + "\n")
         if (it + 1) % args.save_every == 0 or it + 1 == args.iters:
