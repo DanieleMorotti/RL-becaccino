@@ -90,6 +90,31 @@ class HeuristicAgent:
         return score.masked_fill(~legal, -1e9).argmax(1)
 
 
+class PairAgent:
+    """A team of two different players: `first` sits in seat 0 or 1, `second` in seat 2 or 3."""
+
+    def __init__(self, first, second):
+        self.first, self.second = first, second
+
+    def reset(self):
+        for agent in (self.first, self.second):
+            if hasattr(agent, "reset"):
+                agent.reset()
+
+    def _split(self, env, mask):
+        mine = torch.ones_like(env.cur, dtype=torch.bool) if mask is None else mask
+        is_first = env.cur < 2
+        return is_first, mine & is_first, mine & ~is_first
+
+    def choose_trump(self, env: VecEnv, mask=None):
+        is_first, m1, m2 = self._split(env, mask)
+        return torch.where(is_first, self.first.choose_trump(env, m1), self.second.choose_trump(env, m2))
+
+    def act(self, env, obs, legal, mask=None):
+        is_first, m1, m2 = self._split(env, mask)
+        return torch.where(is_first, self.first.act(env, obs, legal, m1), self.second.act(env, obs, legal, m2))
+
+
 class NNAgent:
     def __init__(self, actor, greedy: bool = True, name: str = "nn"):
         self.actor = actor

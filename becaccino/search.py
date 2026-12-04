@@ -82,8 +82,11 @@ def sample_worlds(env: VecEnv, idx: torch.Tensor, k: int, marginals: torch.Tenso
 class SearchAgent:
     def __init__(self, actor, critic=None, worlds: int = 128, beta: float = 1.0, margin: float = 0.0,
                  z: float = 2.0, proposal: str = "belief", gamma: float = 1.0, pool: int | None = None,
-                 max_batch: int = 32768, name: str = "search"):
+                 max_batch: int = 32768, trust: bool = False, name: str = "search"):
         self.actor, self.critic = actor, critic
+        # trust: take the deals as drawn from the hidden-hand head, without correcting the proposal back
+        # to a uniform prior (with beta 0 this is the head's own inference and nothing else)
+        self.trust = trust
         self.k, self.beta, self.margin, self.z = worlds, beta, margin, z
         self.pool = pool or worlds  # worlds that get weighted; `worlds` of them are resampled and played out
         self.proposal, self.gamma = proposal, gamma
@@ -173,7 +176,7 @@ class SearchAgent:
             assert (sim.void == rep(env.void)).all() and (sim.played_step == rep(env.played_step)).all()
             assert torch.isfinite(loglik[ok]).all()
 
-        logw = (self.beta * loglik - logq).masked_fill(~ok, float("-inf")).view(g, k)
+        logw = (self.beta * loglik - (0.0 if self.trust else logq)).masked_fill(~ok, float("-inf")).view(g, k)
         dead = ~ok.view(g, k).any(1)
         logw = torch.where(dead[:, None], torch.zeros_like(logw), logw)
         self.stats["dead"] += (~ok).float().view(g, k).mean(1).sum().item()

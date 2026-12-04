@@ -59,6 +59,9 @@ def parse_args():
                         "card is played out to the end of the hand (0 = off)")
     p.add_argument("--cf-coef", type=float, default=1.0, help="weight of the look-ahead loss")
     p.add_argument("--eval-vs", default=None, help="checkpoint to play against at every evaluation")
+    p.add_argument("--opponent", default=None,
+                   help="checkpoint that holds one team in every hand, fixed and greedy; only the other "
+                        "team learns (a best response to it, to measure how exploitable it is)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = library default)")
     p.add_argument("--duty", type=float, default=1.0,
@@ -164,6 +167,83 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0
     if cf_idx:
         batch["cf_idx"], batch["cf_q"], batch["cf_p0"] = torch.cat(cf_idx), torch.cat(cf_q), torch.cat(cf_p0)
     stats = {"points0": pts[:, 0].mean().item(), "chooser_points": (pts[:, 0] * (chooser_sign > 0) + pts[:, 1] * (chooser_sign < 0)).mean().item()}
+    return batch, stats
+
+
+@torch.no_grad()
+def collect_vs(env: VecEnv, actor: Actor, critic: Critic, lam: float, opponent: NNAgent):
+    """Hands where one team is the learner and the other the fixed `opponent` (alternating by row).
+
+    Only the learner's decisions enter the batch. Advantages run over the learner's own
+    decisions, in its frame, with the points of the moves in between added to the next step."""
+    n, dev = env.N, env.device
+    env.reset()
+    lteam = torch.arange(n, device=dev) % 2
+    lsign = 1.0 - 2.0 * lteam.float()                  # team-0 points -> learner's points
+
+    # ---- trump choice: the learner learns it only where it is the chooser
+    cand_actor, cand_obs, cand_extra = trump_candidates(env)
+    t_logits = actor.trump_logits(cand_actor)
+    t_probs = t_logits.softmax(-1)
+    t_sampled = torch.multinomial(t_probs, 1, generator=env.gen).squeeze(1)
+    l_choose = (env.cur % 2) == lteam
+    t_action = torch.where(l_choose, t_sampled, opponent.choose_trump(env))
+    t_logp = t_logits.log_softmax(-1).gather(1, t_action[:, None]).squeeze(1)
+    cand_v = critic(cand_obs.view(n * 4, -1), cand_extra.view(n * 4, -1)).view(n, 4)
+    baseline = (t_probs * cand_v).sum(-1)              # chooser's frame
+    env.choose_trump(t_action)
+
+    obs_b = torch.empty(40, n, ACTOR_DIM, device=dev)
+    extra_b = torch.empty(40, n, CRITIC_EXTRA, device=dev)
+    legal_b = torch.empty(40, n, 40, device=dev, dtype=torch.bool)
+    act_b = torch.empty(40, n, device=dev, dtype=torch.long)
+    logp_b = torch.empty(40, n, device=dev)
+    v_b = torch.zeros(40, n, device=dev)               # critic value in the learner's frame, learner steps only
+    mine_b = torch.empty(40, n, device=dev, dtype=torch.bool)
+    rew_b = torch.empty(40, n, device=dev)             # learner's reward
+    for t in range(40):
+        obs, extra, legal = env.observe()
+        mine = (env.cur % 2) == lteam
+        logits = actor(obs, legal)
+        logp_all = logits.log_softmax(-1)
+        sampled = torch.multinomial(logp_all.exp(), 1, generator=env.gen).squeeze(1)
+        action = torch.where(mine, sampled, opponent.act(env, obs, legal))
+        obs_b[t], extra_b[t], legal_b[t], act_b[t], mine_b[t] = obs, extra, legal, action, mine
+        logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1)
+        v_b[t] = torch.where(mine, critic(obs, extra), torch.zeros_like(v_b[t]))
+        rew_b[t] = lsign * env.step(action).float() / 33.0
+    pts = env.points().float()
+    units = env.units.float()
+    rew_b[39] += lsign * ((pts[:, 0] - pts[:, 1]) / 11.0 - (units[:, 0] - units[:, 1]) / 33.0)
+
+    # ---- GAE(lambda), gamma = 1, over the learner's decisions only
+    adv = torch.zeros(40, n, device=dev)
+    last = torch.zeros(n, device=dev)
+    next_v = torch.zeros(n, device=dev)
+    acc = torch.zeros(n, device=dev)
+    for t in reversed(range(40)):
+        acc = acc + rew_b[t]
+        m = mine_b[t]
+        delta = acc + next_v - v_b[t]
+        new_last = delta + lam * last
+        adv[t] = torch.where(m, new_last, adv[t])
+        last = torch.where(m, new_last, last)
+        next_v = torch.where(m, v_b[t], next_v)
+        acc = torch.where(m, torch.zeros_like(acc), acc)
+    # the first card is the chooser's: for the learner as chooser it is its own first decision
+    t_adv = (v_b[0] - baseline) + lam * adv[0]
+
+    keep = mine_b.reshape(-1)
+    flat = lambda x: x.reshape(40 * n, *x.shape[2:])[keep]  # noqa: E731
+    ret = adv + v_b
+    batch = {
+        "obs": flat(obs_b), "extra": flat(extra_b), "legal": flat(legal_b), "action": flat(act_b),
+        "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(v_b),
+        "t_obs": cand_actor[l_choose], "t_action": t_action[l_choose], "t_logp": t_logp[l_choose],
+        "t_adv": t_adv[l_choose],
+    }
+    l_pts = torch.where(lteam == 0, pts[:, 0] - pts[:, 1], pts[:, 1] - pts[:, 0])
+    stats = {"learner_margin": l_pts.mean().item()}
     return batch, stats
 
 
@@ -289,6 +369,7 @@ def main():
     env = VecEnv(args.envs, device=dev, seed=args.seed)
     heuristic = HeuristicAgent()
     rival = NNAgent(load_checkpoint(args.eval_vs, dev), greedy=True) if args.eval_vs else None
+    opponent = NNAgent(load_checkpoint(args.opponent, dev), greedy=True) if args.opponent else None
     log_path = run_dir / "log.jsonl"
     t0 = time.time()
     print(f"run={args.run} device={dev} envs={args.envs} actor_params="
@@ -304,7 +385,10 @@ def main():
                 group["lr"] = lr
 
         actor.eval(); critic.eval()
-        batch, stats = collect(env, actor, critic, args.lam, args.cf)
+        if opponent is not None:
+            batch, stats = collect_vs(env, actor, critic, args.lam, opponent)
+        else:
+            batch, stats = collect(env, actor, critic, args.lam, args.cf)
         actor.train(); critic.train()
         logs = ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef)
         del batch

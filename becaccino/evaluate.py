@@ -8,7 +8,9 @@ Agent specs:
     random | heuristic | ts[:iterations]              (ts = the repo's current TypeScript bot)
     <checkpoint.pt>                                    greedy policy network
     <checkpoint.pt>:sample                             policy network, sampling
-    <checkpoint.pt>:search[:k=128,pool=2048,z=2,beta=1,margin=0,proposal=belief|uniform,trump=critic|net]  network + search
+    <checkpoint.pt>:qsearch:q=<oracle_q.pt>[,k=..,pool=..,z=..,beta=..]  same search, learned per-card values instead of play-outs
+    SPEC_A+SPEC_B                                      a team of two different players (A in seat 0/1, B in seat 2/3)
+    <checkpoint.pt>:search[:k=128,pool=2048,z=2,beta=1,margin=0,proposal=belief|uniform,trump=critic|net,trust=0|1]  network + search
 """
 from __future__ import annotations
 
@@ -17,13 +19,16 @@ import time
 
 import torch
 
-from .agents import HeuristicAgent, NNAgent, RandomAgent
+from .agents import HeuristicAgent, NNAgent, PairAgent, RandomAgent
 from .arena import fmt, match_win_rate, play_duplicate
 from .device import pick_device
 from .nets import load_checkpoint
 
 
 def make_agent(spec: str, device, workers: int = 8):
+    if "+" in spec:
+        first, second = spec.split("+", 1)
+        return PairAgent(make_agent(first, device, workers), make_agent(second, device, workers))
     if spec == "random":
         return RandomAgent()
     if spec == "heuristic":
@@ -42,8 +47,15 @@ def make_agent(spec: str, device, workers: int = 8):
                            worlds=int(kw.get("k", 128)), beta=float(kw.get("beta", 1.0)),
                            margin=float(kw.get("margin", 0.0)), z=float(kw.get("z", 2.0)),
                            proposal=kw.get("proposal", "belief"), gamma=float(kw.get("gamma", 1.0)),
-                           pool=int(kw["pool"]) if "pool" in kw else None,
+                           pool=int(kw["pool"]) if "pool" in kw else None, trust=kw.get("trust") == "1",
                            max_batch=int(kw.get("batch", 32768)))
+    if mode == "qsearch":  # search with learned per-card values instead of play-outs (B3)
+        from .oracle_q import QSearchAgent, load_oracle_q
+        actor, critic = load_checkpoint(path, device, with_critic=True)
+        kw = dict(item.split("=") for item in parts[2].split(","))
+        return QSearchAgent(actor, critic, load_oracle_q(kw["q"], device), worlds=int(kw.get("k", 128)),
+                            beta=float(kw.get("beta", 1.0)), z=float(kw.get("z", 2.0)),
+                            pool=int(kw["pool"]) if "pool" in kw else None, trust=kw.get("trust") == "1")
     return NNAgent(load_checkpoint(path, device), greedy=(mode != "sample"), name=path)
 
 

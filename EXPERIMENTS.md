@@ -54,7 +54,7 @@ Each entry gives what was run, the exact command or script, and the result, so i
 - **Hidden-hand head:** an otherwise identical run without it reached +1.57 at iteration 100 against +1.62 with it (± 0.06 each). No cost to the policy; the search in S1 depends on it.
 - **Mixed precision** gave no speed-up and was not used.
 
-**Conclusion:** the plain network beats the MCTS bot by about 1.3 points per hand. Against its own earlier versions it kept improving to the end, but from iteration 500 to 1200 the gain against the MCTS bot is not visible (+1.33 → +1.28): later self-play made it better against its own style rather than against a different player. The curve is flat over the last 200 iterations, but the learning rate is close to its floor there, so this does not separate "the method is exhausted" from "the schedule ended".
+**Conclusion:** the plain network beats the MCTS bot by about 1.3 points per hand. Against its own earlier versions it kept improving to the end (1200 vs 500 +0.22). Against the MCTS bot the two checkpoints are level (+1.33 → +1.28), but with ± 0.2 on a few hundred deals a gain of that size could not be seen there either way, so this does not show that the later progress is specific to its own style. The curve is flat over the last 200 iterations, but the learning rate is close to its floor there, so this does not separate "the method is exhausted" from "the schedule ended".
 
 ### S1 — Decision-time search on top of E1 (`becaccino/search.py`) — beats the network itself, no gain shown against the MCTS bot
 
@@ -166,3 +166,63 @@ Commands: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt:search:k=128,p
 
 **Conclusion:** the look-ahead values are right, but used as an extra loss they made the network about 0.1 points per hand worse, with no recovery in 300 iterations; restarting from the checkpoint accounts for at most 0.05 of that. The updates followed the results of single deals: better on the hands just played, no better on fresh ones. A changed card is worth about half a point on average, and the result of one deal varies by about two, so a label from a single deal needs far more averaging than this setup gives it.
 
+### M1 — Playing with a partner other than itself — no meaningful dependence on its own conventions
+
+**Question:** one network plays all four seats in training, so it could rely on habits that only its own partner shares. That would make it weaker next to any other partner, a person included.
+
+**Method:** a team of two different players (`A+B` in the agent specs, `becaccino/agents.py: PairAgent`) plays against each of the two pure teams. If the players combine without friction, the mixed team lands halfway between them: its margin against A + A and against B + B add up to zero. The penalty is how far below halfway it lands, −(margin vs A + A + margin vs B + B) / 2. Each mixed team played in both seat orders, 8000 duplicate deals per match, `--seed 4242`. A = E1's final network.
+
+| Partner B | E1 + E1 vs B + B | Mixed vs E1 + E1 | Mixed vs B + B | Penalty |
+|---|---|---|---|---|
+| E3, final (same start as E1, different schedule) | +0.06 | −0.03 | +0.03 | 0.00 |
+| E2, final (smaller network, different start) | +0.16 | −0.09 | +0.07 | +0.01 |
+| E1 at iteration 100 | +0.66 | −0.39 | +0.30 | +0.05 |
+| `heuristic` | +1.98 | −1.10 | +0.96 | +0.07 |
+
+Margins ± 0.03 (± 0.04 for `heuristic`); penalties about ± 0.02.
+
+Command pattern: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt+heuristic --y heuristic --deals 8000 --seed 4242`.
+
+**Conclusion:** next to another network the penalty is zero within noise. Next to a player of a different style (an early checkpoint, the heuristic) it is 0.05–0.07 points per hand, a few percent of the difference between the players. The network does not lean on private conventions to any meaningful degree, at least with partners that do not use call words. Training against a pool of partners (direction C) has little to recover here; better play in itself matters more.
+
+### B3 — Learned per-card values in place of the search's play-outs (`runs/b3_oracle_q`) — not good enough
+
+**Idea:** S1 is too slow to run on the millions of positions a "learn from the search" loop needs. With the deal known and the network finishing the hand greedily, the result of each card is a fixed number, so a network that sees all hands can learn it by regression without label noise. Inside the search it would replace one play-out per legal card with one forward pass per sampled deal.
+
+- **Model and data** (`becaccino/oracle_q.py`): trunk of the critic's size (512 × 3), initialised from E1's critic, one output per card; target = result of every legal card on the real deal with E1 finishing the hand (`lookahead_values`), centred over the legal cards. Positions from E1's self-play, 12 per hand, 20% of moves sampled from the policy instead of greedy. 120 iterations, 8.6M positions, 2 epochs each, learning rate 3e-4 → 3e-5.
+- **Command:** `python -m becaccino.oracle_q --base runs/v2/ckpt_01200.pt --run b3_oracle_q --iters 120`
+- **Fit on 143k held-out positions:** 19% of the variance between cards explained (still rising slowly at the end). The network's own card is an exact best one in 76% of positions, the predicted best card in 80%; the predicted best card gains +0.12 points per decision over the network's card, the exact best +0.72.
+- **In play, choosing the predicted best card on the true deal** (a diagnostic, it sees the hidden hands) vs E1: +1.59 ± 0.05 over 4000 deals. Exact values +3.16 ± 0.12; E1's critic one card ahead +0.19 ± 0.26 (S1).
+
+**Search with the learned values** (`ckpt:qsearch:q=...`) against E1, same deals as S1 (`--deals 200 --chunk 50`, default seed). "Weighting" = 2048 deals weighted by how likely the network makes the others' observed play, 128 resampled (S1). "Uniform" = `beta` 0: deals consistent with the known voids, all equally likely. "Hidden-hand head" = `beta` 0, `trust=1`: deals drawn from the network's prediction of who holds each card, taken as they come.
+
+| Card values | Deals | Margin | Changed moves | Time per decision |
+|---|---|---|---|---|
+| play-outs (S1) | weighting | +0.74 ± 0.19 | 8.3% | ~360 ms |
+| learned | weighting | +0.33 ± 0.22 | 26.8% | ~260 ms |
+| play-outs | hidden-hand head | +0.16 ± 0.16 | 6.6% | ~130 ms |
+| play-outs | uniform | −0.06 ± 0.16 | 3.8% | ~130 ms |
+| learned | hidden-hand head | +0.01 ± 0.09 (800 deals) | 24.5% | ~18 ms |
+| learned | uniform | −0.18 ± 0.09 (800 deals) | 17.8% | ~18 ms |
+
+Times on 2 CPU threads. Timing of S1 alone: weighting 241 ms, play-outs 119 ms per decision.
+
+**Conclusion:** the learned values are far better than the critic but keep only about half of what the exact values give, and inside the search they change three times as many cards as the play-outs and keep at most half of the gain. The table also shows where S1's gain comes from: reading the other players' play. Without the weighting, exact play-outs gain nothing (uniform) or little (hidden-hand head), and the weighting is two thirds of the cost. Neither cheap substitute is good enough today, so a cheap version of S1 is not available with these components.
+
+### J1 — How exploitable is E1? A team trained only to beat it (`runs/j1_exploit`) — no weakness found
+
+**Question:** E1 learned by playing itself. If self-play stopped short of good play, a player trained only to beat E1 should find its weaknesses and beat it clearly. The margin such an exploiter reaches is a lower bound on how far E1 is from best play.
+
+- **Set-up** (`train.py --opponent`): in every hand one team is E1's final network, fixed and greedy (as in the web UI); the other team learns by PPO, starting from E1's weights. Teams alternate by hand. Only the learner's decisions are trained; advantages run over its own decisions, with the points of the moves in between credited to its next one.
+- **Command:** `python -m becaccino.train --run j1_exploit --iters 600 --init runs/v2/ckpt_01200.pt --opponent runs/v2/ckpt_01200.pt --eval-vs runs/v2/ckpt_01200.pt --lr 2e-4 --lr-final 3e-5 --ent 0.005 --ent-final 0.003`. Paused at iteration 200 to check the code and resumed exactly from `ckpt_00200.pt`.
+- **Code check (`runs/j1_check`):** same set-up against E1 at iteration 100, starting from it, constant learning rate 2e-4, 50 iterations: 0.00 → +0.16 ± 0.05 against it. The method does find weaknesses when they are there.
+- **Exploiter against E1** (greedy, 4000 duplicate deals each, ± 0.04):
+
+| Iteration | 1 | 50 | 100 | 200 | 300 | 400 | 500 | 550 | 600 |
+|---|---|---|---|---|---|---|---|---|---|
+| Margin | −0.03 | −0.09 | −0.12 | −0.09 | −0.06 | −0.02 | −0.02 | +0.00 | −0.02 |
+| vs `heuristic` | +2.01 | +1.92 | +1.92 | +1.90 | +1.92 | +1.92 | +1.93 | +1.93 | +1.97 |
+
+- **Training margin** (learner sampling its cards vs greedy E1, mean over 50 iterations): −0.11 at the start, −0.15 around iteration 100, −0.07 at 300, −0.02 over the last 50.
+
+**Conclusion:** 600 iterations (4.9M hands) of training aimed only at beating E1 end level with it (−0.02 ± 0.04), after the usual dip from restarting a trained network. The same method gained +0.16 in 50 iterations against a weaker checkpoint. Starting from E1, there is no weakness within reach: E1 is close to a local equilibrium of its own game. This is a lower bound: an exploiter trained from scratch could find a different style that beats it, at the cost of a full training run. The remaining gains are not in patching E1 against itself, but in what the search adds (reading the others' cards, +0.74) and in the parts of the game that are not modelled.

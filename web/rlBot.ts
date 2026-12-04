@@ -6,8 +6,8 @@ import { LocalMatchSnapshot, TableEntry, getCurrentHandHistory, getPlayer } from
 import { parseCard } from "../../src/lib/gameLogic";
 import type { BotDecision } from "../../src/lib/bot/becaccinoBot";
 
-const SUIT_KEYS = ["CUPS", "COINS", "CLUBS", "SWORDS"];
-const RANK_KEYS = ["4", "5", "6", "7", "F", "H", "K", "1", "2", "3"]; // ascending trick strength
+export const SUIT_KEYS = ["CUPS", "COINS", "CLUBS", "SWORDS"];
+export const RANK_KEYS = ["4", "5", "6", "7", "F", "H", "K", "1", "2", "3"]; // ascending trick strength
 const RANK_UNITS = [0, 0, 0, 0, 1, 1, 1, 3, 1, 1];
 const CARD_F = 26;
 const GLOBAL_F = 51;

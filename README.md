@@ -39,16 +39,27 @@ full log of what was tried and measured.
 
 `rl/web/` is a local-only version of the game against the bots. It reuses the app's own screens,
 engine and card images from `src/` and `public/` without changing them, and replaces the MCTS
-bot with the network, which runs in the browser (a few milliseconds per move, no Python, no Firebase).
+bot with the trained agent (no Firebase). By default the bots are the network plus the
+decision-time search, served by a local Python process that the UI's dev server starts and stops
+by itself (about 0.4 s per move on 2 CPU threads); if it cannot start, the UI falls back to the
+network alone, running in the browser.
 
 ```bash
-# from the repo root, Node 20 or newer
+# from the repo root, Node 20 or newer (the Python environment of rl/ must exist)
 npx vite -c rl/web/vite.config.ts
-# open http://localhost:3001            (add ?bot=mcts to play the original bot instead)
+# open http://localhost:3001
+#   ?bot=rl         network alone in the browser
+#   ?bot=mcts       the original bot
+# RL_CKPT=runs/<run>/latest.pt before the command picks another checkpoint (path relative to rl/)
 ```
 
-The weights (`rl/web/becaccino-rl.bin`, 4.3 MB) are not versioned: export them from a trained
-checkpoint before starting the web UI, and verify them against the Python network:
+The "Bot" button (bottom left) sets how each bot plays: network alone or network + search, and the
+search settings (`k` deals played out, `pool` deals weighted, `z` confidence needed to override the
+network). "Normale" is the tested setting; the others are not measured yet.
+
+The server receives only what the bot to move can see (its hand, the briscola, who chose it, the
+cards played this hand). The weights for the browser (`rl/web/becaccino-rl.bin`, 4.3 MB) are not
+versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
 cd rl
@@ -56,7 +67,7 @@ cd rl
 .venv/bin/python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
 ```
 
-The web bot is the plain network: no search, and it never says a call word.
+The bots never say a call word and do not read yours.
 
 ## Setup
 
@@ -82,13 +93,18 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 .venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y heuristic --deals 8000
 .venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y ts:500 --deals 300 --chunk 60
 .venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt:search:k=128,pool=2048 --y runs/v2/latest.pt --deals 200 --chunk 50
+.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt+heuristic --y heuristic --deals 8000   # mixed team
+
+# per-card values with all hands visible, for a cheaper search (experiment B3)
+.venv/bin/python -m becaccino.oracle_q --base runs/v2/latest.pt --run b3_oracle_q --iters 120
 
 # check the Python simulator against the real TypeScript engine
 ../node_modules/.bin/tsx bridge/gen_games.ts 3000 > /tmp/games.jsonl && .venv/bin/python scripts/check_rules.py /tmp/games.jsonl
 ```
 
 Agent specs for `evaluate`: `random`, `heuristic`, `ts[:iterations]` (the repo's current bot, run
-through Node), `ckpt.pt`, `ckpt.pt:sample`, `ckpt.pt:search[:k=..,pool=..,z=..]`.
+through Node), `ckpt.pt`, `ckpt.pt:sample`, `ckpt.pt:search[:k=..,pool=..,z=..]`, and `A+B` for a team of two
+different players (A in seat 0 or 1, B in its partner's seat).
 
 ## How it works
 
@@ -129,8 +145,10 @@ over sampled deals overrates cards that only work when you know where everything
 - **Hand points, not match points.** The agent maximises the expected point difference of the
   current hand. It does not play differently at 28-30 than at 0-0.
 - **No maraffa bonus**, because the engine has none.
-- **Trained only against itself.** It has never met a human. Its partner conventions are its own,
-  so with a human partner it may be weaker than these numbers suggest.
+- **Trained only against itself.** It has never met a human. Next to a partner other than itself
+  (another network, the rule-based player) it loses at most about 0.07 points per hand to
+  coordination, so it does not lean on private conventions much; partners who use call words are
+  not covered.
 - **Search is tuned to the network's own style.** It reads the other players' cards as if they
   chose them the way the network would, and plays hands out the same way. Against a player with
   different habits (the TS bot, a human) those inferences can mislead; so far search has only

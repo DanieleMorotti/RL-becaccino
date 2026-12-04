@@ -1,10 +1,14 @@
 // The repo's local game against bots (src/local/LocalBotLabApp.tsx), with the bots driven by the
 // trained network instead of the MCTS bot. Screens, engine and assets are imported from src/
-// unchanged. Add ?bot=mcts to the URL to play against the original bot in the same UI.
-import { useEffect, useMemo, useState } from "react";
+// unchanged. Bots: network + search from the local Python server (default; falls back to the
+// network if the server is not running), ?bot=rl for the network alone in the browser, ?bot=mcts
+// for the original bot.
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
 import { BotDecision, BotSettings, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../../src/lib/bot/becaccinoBot";
 import { RlModel, chooseRlBotAction, loadRlModel } from "./rlBot";
+import { BotSearchSettings, PRESETS, chooseSearchBotAction, searchServerInfo } from "./searchBot";
+import SearchPanel from "./SearchPanel";
 import {
   LocalMatchSnapshot,
   chooseBriscola,
@@ -15,14 +19,16 @@ import {
   resolveTrick,
   startNextHand,
 } from "../../src/lib/becaccinoEngine";
+import { SUITS } from "../../src/lib/gameLogic";
 import LocalGameScreen from "../../src/local/LocalGameScreen";
 import LocalSetupScreen from "../../src/local/LocalSetupScreen";
 import modelUrl from "./becaccino-rl.bin?url";
 
 const LOCAL_MATCH_STORAGE_KEY = "becaccino:local-bot-match";
 const LOCAL_AUTO_BOTS_STORAGE_KEY = "becaccino:local-bot-auto";
+const SEARCH_SETTINGS_STORAGE_KEY = "becaccino:rl-search-settings";
 
-type BotKind = "rl" | "mcts";
+type BotKind = "search" | "rl" | "mcts";
 
 function isBotTurn(match: LocalMatchSnapshot) {
   const currentPlayerId = getCurrentPlayerId(match);
@@ -73,10 +79,41 @@ export default function LocalBotLabApp() {
     }
   });
 
-  const [botKind, setBotKind] = useState<BotKind>(() =>
-    new URLSearchParams(window.location.search).get("bot") === "mcts" ? "mcts" : "rl"
-  );
+  const [botKind, setBotKind] = useState<BotKind>(() => {
+    const requested = new URLSearchParams(window.location.search).get("bot");
+    return requested === "mcts" || requested === "rl" ? requested : "search";
+  });
   const [rlModel, setRlModel] = useState<RlModel | null>(null);
+  const [searchReady, setSearchReady] = useState(false);
+  const [searchSettings, setSearchSettings] = useState<Record<string, BotSearchSettings>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(SEARCH_SETTINGS_STORAGE_KEY) ?? "{}");
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    localStorage.setItem(SEARCH_SETTINGS_STORAGE_KEY, JSON.stringify(searchSettings));
+  }, [searchSettings]);
+  const searchBusy = useRef(false);
+
+  useEffect(() => {
+    if (botKind !== "search" || searchReady) return;
+    let cancelled = false;
+    searchServerInfo().then((agent) => {
+      if (cancelled) return;
+      if (agent) {
+        setSearchReady(true);
+        toast.success(`Bot: ${agent}`);
+      } else {
+        toast.error("Server di ricerca non attivo (python -m becaccino.serve): uso la rete da sola.");
+        setBotKind("rl");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [botKind, searchReady]);
 
   useEffect(() => {
     if (botKind !== "rl" || rlModel) return;
@@ -121,6 +158,22 @@ export default function LocalBotLabApp() {
     localStorage.setItem(LOCAL_AUTO_BOTS_STORAGE_KEY, String(autoBots));
   }, [autoBots]);
 
+  // Announce the briscola and who chose it once per hand (the bot screen of the app shows the suit
+  // only in its Info menu and never the chooser).
+  const announcedHand = useRef<string | null>(null);
+  const briscolaSuit = match?.room.briscolaSuit ?? null;
+  const handNumber = match?.room.handNumber ?? 0;
+  useEffect(() => {
+    if (!match || !briscolaSuit) return;
+    const key = `${handNumber}:${briscolaSuit}`;
+    if (announcedHand.current === key) return;
+    announcedHand.current = key;
+    const suit = SUITS.find((s) => s.key === briscolaSuit)?.label ?? briscolaSuit;
+    const chooserId = match.room.briscolaChooserId;
+    const chooser = chooserId === match.currentUser.uid ? "te" : getPlayer(match, chooserId)?.name ?? "--";
+    toast.info(`Mano ${handNumber}: briscola ${suit}, scelta da ${chooser}`, { duration: 6000 });
+  }, [match, briscolaSuit, handNumber]);
+
   useEffect(() => {
     if (!match) return;
 
@@ -154,13 +207,16 @@ export default function LocalBotLabApp() {
     if (botKind === "rl" && !rlModel) {
       return; // weights still downloading: this effect runs again once they are ready
     }
+    if (botKind === "search" && !searchReady) {
+      return; // server check pending: this effect runs again once it is done
+    }
 
     const timer = window.setTimeout(() => {
       runBotStep();
     }, match.room.phase === "choose_briscola" ? 700 : 900);
 
     return () => window.clearTimeout(timer);
-  }, [match, autoBots, botKind, rlModel]);
+  }, [match, autoBots, botKind, rlModel, searchReady]);
 
   const runBotStep = async () => {
     await new Promise<void>((resolve) => {
@@ -168,6 +224,48 @@ export default function LocalBotLabApp() {
     });
 
     let decision: BotDecision | null = null;
+
+    if (botKind === "search") {
+      const snapshot = match;
+      const playerId = snapshot ? getCurrentPlayerId(snapshot) : null;
+      if (!snapshot || !playerId || !getPlayer(snapshot, playerId)?.isBot || searchBusy.current) return;
+      if (snapshot.room.status === "ended" || !["choose_briscola", "playing"].includes(snapshot.room.phase)) return;
+      searchBusy.current = true;
+      try {
+        decision = await chooseSearchBotAction(snapshot, playerId, searchSettings[playerId] ?? PRESETS.Normale);
+      } catch (error) {
+        toast.error(`${error instanceof Error ? error.message : "Server di ricerca non raggiungibile."} Uso la rete da sola.`);
+        setBotKind("rl");
+        return;
+      } finally {
+        searchBusy.current = false;
+      }
+      const chosen: BotDecision = decision;
+      const room = snapshot.room;
+      setMatch((current) => {
+        // apply only if nothing moved while the server was thinking
+        if (
+          !current ||
+          current.room.phase !== room.phase ||
+          current.room.handNumber !== room.handNumber ||
+          current.room.turnIndex !== room.turnIndex ||
+          current.room.table.length !== room.table.length ||
+          current.room.history.length !== room.history.length
+        ) {
+          return current;
+        }
+        try {
+          return chosen.kind === "choose_briscola"
+            ? chooseBriscola(current, playerId, chosen.action)
+            : playCard(current, playerId, chosen.action, chosen.callWord);
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : "Errore durante il turno del bot.");
+          return current;
+        }
+      });
+      setLastBotDecision(chosen);
+      return;
+    }
 
     setMatch((current) => {
       if (!current) return current;
@@ -231,6 +329,14 @@ export default function LocalBotLabApp() {
   return (
     <>
       <Toaster position="top-center" richColors />
+      {match && botKind === "search" && searchReady ? (
+        <SearchPanel
+          bots={match.players.filter((player) => player.isBot)}
+          humanTeam={match.room.teamByPlayer[match.currentUser.uid]}
+          settings={searchSettings}
+          onChange={(botId, settings) => setSearchSettings((current) => ({ ...current, [botId]: settings }))}
+        />
+      ) : null}
       {match ? (
         <LocalGameScreen
           match={match}
