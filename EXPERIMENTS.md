@@ -226,3 +226,48 @@ Times on 2 CPU threads. Timing of S1 alone: weighting 241 ms, play-outs 119 ms p
 - **Training margin** (learner sampling its cards vs greedy E1, mean over 50 iterations): −0.11 at the start, −0.15 around iteration 100, −0.07 at 300, −0.02 over the last 50.
 
 **Conclusion:** 600 iterations (4.9M hands) of training aimed only at beating E1 end level with it (−0.02 ± 0.04), after the usual dip from restarting a trained network. The same method gained +0.16 in 50 iterations against a weaker checkpoint. Starting from E1, there is no weakness within reach: E1 is close to a local equilibrium of its own game. This is a lower bound: an exploiter trained from scratch could find a different style that beats it, at the cost of a full training run. The remaining gains are not in patching E1 against itself, but in what the search adds (reading the others' cards, +0.74) and in the parts of the game that are not modelled.
+
+### B4 — Learning the search's choices into the network (`runs/b4_*`) — no gain at this scale
+
+**Idea:** one step of the AlphaZero loop. The search (S1) beats the network by +0.74 per hand; if the network is trained to play what the search plays, it should take over part of that gain at no cost per decision, and the step can be repeated.
+
+- **Data** (`becaccino/distill.py generate`): E1 plays itself and the search (S1 settings: 2048 deals weighted, 128 played out, z = 2) picks every card that has a choice. Every position is stored with E1's card and the search's card. From the second batch on, also the search's estimate for every legal card: average gain over E1's card in hand points, and its standard error. 84 shards of 64 hands, 157k positions, of which 94k with per-card gains. The search changed 8.5% of the cards. About 8 positions per second.
+- **Training** (`distill.py train`): E1's policy fine-tuned from its weights; whole shards held out (5%); then distilled vs E1 greedy over 8000 duplicate deals (`seed 4242`). "Hard": cross-entropy to the search's card. "Soft": cross-entropy to E1's own distribution tilted by the gains, π(a)·exp(gain(a)/τ); "shrunk": each gain multiplied by g²/(g² + se²).
+
+| Target | Positions | Learning rate, epochs | Follows the search's changes (held out) | Agrees with E1 (held out) | vs E1 |
+|---|---|---|---|---|---|
+| hard | 60k | 5e-5, 4 | 2.5% | 94.9% | −0.01 ± 0.02 |
+| hard | 63k | 3e-4, 12 | 9.1% | 88.1% | −0.14 ± 0.03 |
+| soft τ 0.5 | 22k | 1e-4, 6 | 4.0% | 97.5% | −0.01 ± 0.02 |
+| soft τ 0.5 shrunk | 22k | 1e-4, 6 | 2.8% | 97.8% | −0.01 ± 0.02 |
+| soft τ 1 | 22k | 1e-4, 6 | 2.8% | 98.2% | +0.01 ± 0.01 |
+| soft τ 1 | 28k / 51k / 93k | 1e-4, 6 | 2.7% / 2.9% / 2.2% | 98.2% / 97.6% / 97.7% | +0.01 / −0.00 / +0.00 (± 0.01) |
+
+- **Fit, soft τ 1:** loss to the target on held-out positions 0.2827 at the start, after training 0.2880 / 0.2878 / 0.2881 with a quarter, half and all of the data. On the training positions (22k run) the distance to the target falls from 0.015 to 0.006 and 10.6% of the changes are followed; on held-out positions it rises from 0.022 to 0.027.
+
+**Conclusion:** the network learns the search's corrections on the positions it is trained on and none of it carries over to new positions, and four times the data shows no trend. With hard labels it is worse: about 5k informative labels against 55k that only repeat E1's card, and the fit breaks E1's own choices (−0.14). The search's gain comes from computation on each position (sampling the hidden hands from the others' play and playing them out), which the network does not pick up from 10⁴–10⁵ examples; AlphaZero-style loops use millions, about 35 hours of generation per million positions at this speed. The search stays at play time (web UI) and the loop is not pursued at this scale.
+
+### E-T1 — Shallow transformer over the cards vs the residual MLP, supervised (`becaccino/arch_test.py`) — reads the hidden hands better, even than E1's head; 30× slower
+
+**Question:** would a transformer read the game better than the MLP at about the same number of parameters? Tested without RL: same positions, same targets, trained from scratch, compared on held-out hands.
+
+- **Data** (`arch_test.py gen`): E1 (greedy) plays hands against itself; every position (all 40 per hand) stored with the player's observation, the true holder of every hidden card, and E1's card distribution. 10k hands (400k positions), and 40k hands (1.6M positions); 10% of the hands held out.
+- **Targets:** who holds each hidden card among the other three (cross-entropy averaged over the hidden cards; guessing gives 1.099), and E1's card (cross-entropy to its distribution, positions with a choice). Both losses summed.
+- **Models:** the residual MLP of E1 on the flat observation; a pre-norm transformer with one token per card (its 26 features plus a learned card embedding) and one token for the game-level features, card outputs from the card tokens. AdamW 3e-4, weight decay 0.01, cosine, minibatch 1024. E1's own hidden-card head (trained along with its policy during RL) as reference.
+- **Commands:** `python -m becaccino.arch_test gen --base runs/v2/ckpt_01200.pt --out runs/et1/data.pt --hands 10000`, then `fit --data runs/et1/data.pt --model mlp --width 512 --blocks 3` / `--model tf --d 192 --layers 5` / `--model e1`.
+
+| Model | Parameters | Training positions × epochs | Hidden cards: error | Hidden cards: right | Agrees with E1 | Forward, 4096 positions |
+|---|---|---|---|---|---|---|
+| E1's head | 2.2M | (RL) | 0.938 | 49.6% | — | — |
+| MLP 256 × 2 | 0.59M | 360k × 10 | 1.008 | 45.3% | 76.6% | 6 ms (CPU) |
+| MLP 512 × 3 | 2.2M | 360k × 10 | 0.995 | 46.3% | 79.7% | 20 ms (CPU) |
+| transformer d 128, 3 layers | 0.61M | 360k × 10 | 0.984 | 46.4% | 77.1% | 180 ms (GPU) |
+| transformer d 192, 5 layers | 2.25M | 360k × 10 | 0.938 | 49.5% | 83.0% | 600 ms (GPU) |
+| MLP 512 × 3 | 2.2M | 1.44M × 4 | 0.971 | 47.5% | 86.5% | 22 ms (CPU) |
+| transformer d 192, 5 layers | 2.25M | 1.44M × 2 | 0.956 | 48.3% | 80.9% | 670 ms (GPU) |
+| transformer d 192, 5 layers | 2.25M | 1.44M × 6 | **0.904** | **51.6%** | 87.4% | 680 ms (GPU) |
+| E1's head, same held-out hands | 2.2M | (RL) | 0.940 | 49.4% | — | — |
+
+Training time for 360k × 10: MLP 512 × 3 1 minute, transformer d 192 27 minutes; 1.44M × 6: 65 minutes. The MLPs stop improving and overfit within 10 epochs; the large transformer was still improving slowly at the end of every run.
+
+**Conclusion:** at the same size and data the transformer reads the hidden hands clearly better than the MLP, and with 1.44M positions it goes beyond E1's own head (0.904 against 0.940, i.e. 23% more of the gap from guessing closed), even though that head was trained on far more positions during RL; with enough training it also imitates E1's card better than an MLP does. The price is about 30 times the compute per forward pass, which makes a full self-play training with it about ten times longer and rules it out for the search's play-outs. It fits where it is called once per decision: as the hidden-card model that proposes the deals for the search (saved in `runs/et1/tf_d192_L5.pt`).

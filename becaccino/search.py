@@ -127,6 +127,10 @@ class SearchAgent:
     def act(self, env: VecEnv, obs, legal, mask=None):
         logits, belief = self.actor.policy_and_belief(obs, legal)
         action = logits.argmax(1)
+        # per-card estimates of the last call, for learning from the search: average gain over the
+        # network's card (hand points) and its standard error; NaN where not searched or not legal
+        self.last_gain = torch.full((env.N, 40), float("nan"), device=env.device)
+        self.last_se = torch.full((env.N, 40), float("nan"), device=env.device)
         need = legal.sum(1) > 1
         if mask is not None:
             need &= mask
@@ -221,6 +225,11 @@ class SearchAgent:
         se = (var / ess[:, None].clamp(min=1.0)).sqrt()
         score = (mean - self.z * se).masked_fill(
             torch.arange(n_cand, device=dev)[None, :] >= n_legal[:, None], float("-inf"))
+        ok = (torch.arange(n_cand, device=dev)[None, :] < n_legal[:, None]) & ~dead[:, None]
+        rows = idx[:, None].expand(g, n_cand)[ok]
+        cols = cards[:, :n_cand][ok]
+        self.last_gain[rows, cols] = mean[ok]
+        self.last_se[rows, cols] = se[ok]
         best_j = score.argmax(1)
         best_score = score.gather(1, best_j[:, None]).squeeze(1)
         best = cards.gather(1, best_j[:, None]).squeeze(1)
