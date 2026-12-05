@@ -1,9 +1,9 @@
 // Bot moves from the local Python server (`python -m becaccino.serve`): the trained network plus
 // decision-time search, which is too slow to run in the browser. Only what the player to move
 // knows is sent: its own hand, the briscola, who chose it and the cards played so far this hand.
-import { LocalMatchSnapshot, getCurrentHandHistory, getPlayer } from "../../src/lib/becaccinoEngine";
-import { parseCard } from "../../src/lib/gameLogic";
-import type { BotDecision } from "../../src/lib/bot/becaccinoBot";
+import { LocalMatchSnapshot, getCurrentHandHistory, getPlayer } from "../app/src/lib/becaccinoEngine";
+import { parseCard } from "../app/src/lib/gameLogic";
+import type { BotDecision } from "../app/src/lib/bot/becaccinoBot";
 import { RANK_KEYS, SUIT_KEYS } from "./rlBot";
 
 const API = "/rl-api"; // proxied by rl/web/vite.config.ts to the Python server

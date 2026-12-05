@@ -1,8 +1,8 @@
 """Replays hands produced by the real TypeScript engine inside VecEnv and checks that
 turn order, legal moves, trick winners and scores are identical.
 
-    npx tsx rl/bridge/gen_games.ts 2000 > /tmp/games.jsonl
-    python rl/scripts/check_rules.py /tmp/games.jsonl
+    npx tsx bridge/gen_games.ts 2000 > /tmp/games.jsonl
+    python scripts/check_rules.py /tmp/games.jsonl
 """
 import json
 import sys

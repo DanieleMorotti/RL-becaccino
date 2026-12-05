@@ -5,3 +5,5 @@ __pycache__/
 web/*.bin
 # private working notes
 NOTES.md
+node_modules/
+dist/

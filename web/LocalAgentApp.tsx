@@ -5,7 +5,7 @@
 // for the original bot.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
-import { BotDecision, BotSettings, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../../src/lib/bot/becaccinoBot";
+import { BotDecision, BotSettings, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
 import { RlModel, chooseRlBotAction, loadRlModel } from "./rlBot";
 import { BotSearchSettings, PRESETS, chooseSearchBotAction, searchServerInfo } from "./searchBot";
 import SearchPanel from "./SearchPanel";
@@ -18,10 +18,10 @@ import {
   playCard,
   resolveTrick,
   startNextHand,
-} from "../../src/lib/becaccinoEngine";
-import { SUITS } from "../../src/lib/gameLogic";
-import LocalGameScreen from "../../src/local/LocalGameScreen";
-import LocalSetupScreen from "../../src/local/LocalSetupScreen";
+} from "../app/src/lib/becaccinoEngine";
+import { SUITS } from "../app/src/lib/gameLogic";
+import LocalGameScreen from "../app/src/local/LocalGameScreen";
+import LocalSetupScreen from "../app/src/local/LocalSetupScreen";
 import modelUrl from "./becaccino-rl.bin?url";
 
 const LOCAL_MATCH_STORAGE_KEY = "becaccino:local-bot-match";

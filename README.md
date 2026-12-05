@@ -1,8 +1,13 @@
-# Becaccino RL agent
+# RL-becaccino
 
 A self-play reinforcement-learning agent for Becaccino / Maraffone, plus an optional
 decision-time search on top of it. Training and evaluation are Python (PyTorch); `web/` is a local
-version of the game UI that plays against the trained network. Nothing in `src/` is touched.
+version of the game UI that plays against the trained network.
+
+`app/` is a copy of the parts of the BecaccinoPWA app that this project uses: the game engine, the
+app's bot (MCTS), the local game screens, the stylesheet and the card images. It is a copy, not a
+link, so it can be changed here freely; it was taken from the app as it was when this project
+started.
 
 ## Results
 
@@ -12,9 +17,9 @@ lost (a hand is worth 11), with a 95% interval.
 
 | Match-up | Margin per hand | Matches to 31 won | Deals |
 |---|---|---|---|
-| Network vs current TS bot (500 iterations) | +1.28 ± 0.21 | 72% | 300 |
-| Network + search vs current TS bot | +1.30 ± 0.26 | 74% | 200 |
-| Network + search without opponent modelling (`beta=0`) vs current TS bot | +1.62 ± 0.27 | 79% | 200 |
+| Network vs the app's TS bot (500 iterations) | +1.28 ± 0.21 | 72% | 300 |
+| Network + search vs the app's TS bot | +1.30 ± 0.26 | 74% | 200 |
+| Network + search without opponent modelling (`beta=0`) vs the app's TS bot | +1.62 ± 0.27 | 79% | 200 |
 | Network + search vs network | +0.74 ± 0.19 | 64% | 200 |
 | Network vs rule-based heuristic | +2.00 ± 0.04 | 85% | 8000 |
 | Network vs itself at iteration 500 | +0.22 ± 0.03 | 55% | 8000 |
@@ -24,7 +29,7 @@ lost (a hand is worth 11), with a 95% interval.
 rates are bootstrapped from the hands played.
 
 Two things to read from this:
-- The network alone beats the current bot clearly, and it answers instantly (one forward pass of
+- The network alone beats the app's bot clearly, and it answers instantly (one forward pass of
   a 2.2 M-parameter MLP).
 - Search beats the network head to head, but **that gain does not carry over against the TS bot**.
   The search assumes everyone at the table plays like the network; that is exactly true against
@@ -37,20 +42,19 @@ full log of what was tried and measured.
 
 ## Play in the web UI
 
-`rl/web/` is a local-only version of the game against the bots. It reuses the app's own screens,
-engine and card images from `src/` and `public/` without changing them, and replaces the MCTS
-bot with the trained agent (no Firebase). By default the bots are the network plus the
+`web/` is a local-only version of the game against the bots. It uses the app's screens, engine and
+card images copied in `app/`, and replaces the MCTS bot with the trained agent (no Firebase). By default the bots are the network plus the
 decision-time search, served by a local Python process that the UI's dev server starts and stops
 by itself (about 0.4 s per move on 2 CPU threads); if it cannot start, the UI falls back to the
 network alone, running in the browser.
 
 ```bash
-# from the repo root, Node 20 or newer (the Python environment of rl/ must exist)
-npx vite -c rl/web/vite.config.ts
+# Node 20 or newer; the Python environment must exist (see Setup)
+npm run ui
 # open http://localhost:3001
 #   ?bot=rl         network alone in the browser
-#   ?bot=mcts       the original bot
-# RL_CKPT=runs/<run>/latest.pt before the command picks another checkpoint (path relative to rl/)
+#   ?bot=mcts       the app's original bot
+# RL_CKPT=runs/<run>/latest.pt before the command picks another checkpoint
 ```
 
 The "Bot" button (bottom left) sets how each bot plays: network alone or network + search, and the
@@ -58,11 +62,10 @@ search settings (`k` deals played out, `pool` deals weighted, `z` confidence nee
 network). "Normale" is the tested setting; the others are not measured yet.
 
 The server receives only what the bot to move can see (its hand, the briscola, who chose it, the
-cards played this hand). The weights for the browser (`rl/web/becaccino-rl.bin`, 4.3 MB) are not
+cards played this hand). The weights for the browser (`web/becaccino-rl.bin`, 4.3 MB) are not
 versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
-cd rl
 .venv/bin/python scripts/export_web.py runs/v2/latest.pt
 .venv/bin/python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
 ```
@@ -72,10 +75,13 @@ The bots never say a call word and do not read yours.
 ## Setup
 
 ```bash
-cd rl
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
-# the TypeScript bot bridge also needs `npm install` at the repo root
+npm install   # web UI, and the bridge to the app's TypeScript bot and engine
 ```
+
+Trained weights are not versioned. To play, put the network in `runs/v2/` (`ckpt_01200.pt`, also as
+`latest.pt`, the UI's default) and the browser export in `web/becaccino-rl.bin` (or rebuild it with
+`scripts/export_web.py`).
 
 ## Use
 
@@ -98,11 +104,19 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requi
 # per-card values with all hands visible, for a cheaper search (experiment B3)
 .venv/bin/python -m becaccino.oracle_q --base runs/v2/latest.pt --run b3_oracle_q --iters 120
 
-# check the Python simulator against the real TypeScript engine
-../node_modules/.bin/tsx bridge/gen_games.ts 3000 > /tmp/games.jsonl && .venv/bin/python scripts/check_rules.py /tmp/games.jsonl
+# learning from the search's choices (experiment B4)
+.venv/bin/python -m becaccino.distill generate --base runs/v2/latest.pt --out runs/b4_data --hands 512 --seed 1
+.venv/bin/python -m becaccino.distill train --base runs/v2/latest.pt --data runs/b4_data --target soft --tau 1
+
+# MLP vs transformer on the same supervised data (experiment E-T1)
+.venv/bin/python -m becaccino.arch_test gen --base runs/v2/latest.pt --out runs/et1/data.pt --hands 10000
+.venv/bin/python -m becaccino.arch_test fit --data runs/et1/data.pt --model tf --d 192 --layers 5
+
+# check the Python simulator against the TypeScript engine
+node_modules/.bin/tsx bridge/gen_games.ts 3000 > /tmp/games.jsonl && .venv/bin/python scripts/check_rules.py /tmp/games.jsonl
 ```
 
-Agent specs for `evaluate`: `random`, `heuristic`, `ts[:iterations]` (the repo's current bot, run
+Agent specs for `evaluate`: `random`, `heuristic`, `ts[:iterations]` (the app's bot in `app/`, run
 through Node), `ckpt.pt`, `ckpt.pt:sample`, `ckpt.pt:search[:k=..,pool=..,z=..]`, and `A+B` for a team of two
 different players (A in seat 0 or 1, B in its partner's seat).
 
@@ -110,7 +124,7 @@ different players (A in seat 0 or 1, B in its partner's seat).
 
 **Simulator** (`becaccino/venv.py`). Thousands of hands advance in lockstep as PyTorch tensors
 on CPU or GPU (`--device auto|cuda|mps|cpu`, default auto). Rules were checked card for card against
-`src/lib/becaccinoEngine.ts` on 3000 random hands: turn order, legal moves, trick winners, thirds
+the app's engine (`app/src/lib/becaccinoEngine.ts`) on 3000 random hands: turn order, legal moves, trick winners, thirds
 of a point, last-trick bonus, rounding.
 
 **What the agent sees.** Only public information plus its own hand: for each of the 40 cards,
@@ -141,7 +155,7 @@ over sampled deals overrates cards that only work when you know where everything
 ## Limits and assumptions
 
 - **No calls.** "Busso", "striscio", "volo" are not modelled: the agent neither says nor listens
-  to them. The engine does not enforce them and the current bot only uses them as partner hints.
+  to them. The engine does not enforce them and the app's bot only uses them as partner hints.
 - **Hand points, not match points.** The agent maximises the expected point difference of the
   current hand. It does not play differently at 28-30 than at 0-0.
 - **No maraffa bonus**, because the engine has none.
@@ -153,4 +167,4 @@ over sampled deals overrates cards that only work when you know where everything
   chose them the way the network would, and plays hands out the same way. Against a player with
   different habits (the TS bot, a human) those inferences can mislead; so far search has only
   been shown to help against the network itself.
-- Strength against people is unmeasured. The only outside reference is the repo's current bot.
+- Strength against people is unmeasured. The only outside reference is the app's bot.

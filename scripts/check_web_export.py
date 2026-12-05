@@ -1,4 +1,4 @@
-"""Checks that the web app's network bot (rl/web/rlBot.ts + exported weights) picks the
+"""Checks that the web app's network bot (web/rlBot.ts + exported weights) picks the
 same briscola and the same cards as the Python network, on full hands.
 
     python scripts/export_web.py runs/v2/latest.pt

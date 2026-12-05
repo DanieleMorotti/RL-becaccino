@@ -1,10 +1,10 @@
 // Bot driven by the policy network trained in rl/ (self-play PPO).
-// The weights come from `rl/scripts/export_web.py` (rl/web/becaccino-rl.bin).
+// The weights come from `scripts/export_web.py` (web/becaccino-rl.bin).
 // The observation built here must stay identical to `VecEnv.observe` in rl/becaccino/venv.py;
 // `rl/scripts/check_web_export.py` verifies that both sides pick the same cards.
-import { LocalMatchSnapshot, TableEntry, getCurrentHandHistory, getPlayer } from "../../src/lib/becaccinoEngine";
-import { parseCard } from "../../src/lib/gameLogic";
-import type { BotDecision } from "../../src/lib/bot/becaccinoBot";
+import { LocalMatchSnapshot, TableEntry, getCurrentHandHistory, getPlayer } from "../app/src/lib/becaccinoEngine";
+import { parseCard } from "../app/src/lib/gameLogic";
+import type { BotDecision } from "../app/src/lib/bot/becaccinoBot";
 
 export const SUIT_KEYS = ["CUPS", "COINS", "CLUBS", "SWORDS"];
 export const RANK_KEYS = ["4", "5", "6", "7", "F", "H", "K", "1", "2", "3"]; // ascending trick strength

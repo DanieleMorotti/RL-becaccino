@@ -1,6 +1,6 @@
 // Plays random hands with the real TypeScript engine and dumps them as JSON lines.
 // Used to verify that the Python simulator implements exactly the same rules.
-//   npx tsx rl/bridge/gen_games.ts 2000 > games.jsonl
+//   npx tsx bridge/gen_games.ts 2000 > games.jsonl
 import {
   chooseBriscola,
   createLocalMatch,
@@ -8,7 +8,7 @@ import {
   getLegalCards,
   playCard,
   resolveTrick,
-} from "../../src/lib/becaccinoEngine";
+} from "../app/src/lib/becaccinoEngine";
 
 const SUITS = ["CUPS", "COINS", "CLUBS", "SWORDS"];
 const count = Number(process.argv[2] ?? 1000);

@@ -1,6 +1,6 @@
 # Becaccino RL: experiment log
 
-Each entry gives what was run, the exact command or script, and the result, so it can be repeated. Add new entries at the bottom. All paths are relative to `rl/`; commands use the Python of the virtual environment described in `README.md`.
+Each entry gives what was run, the exact command or script, and the result, so it can be repeated. Add new entries at the bottom. All paths are relative to the project root; commands use the Python of the virtual environment described in `README.md`.
 
 ## Evaluation protocol (shared by all entries)
 
@@ -9,7 +9,7 @@ Each entry gives what was run, the exact command or script, and the result, so i
 - **Match win rate:** matches to 31 points, bootstrapped from the hands played (`arena.match_win_rate`). It is a reading aid, not an independent measurement.
 - **Reference opponents:**
   - `heuristic`: a rule-based player (`becaccino/agents.py`), fast enough for thousands of deals. Against random play it scores +3.94 ± 0.08.
-  - `ts:500`: the app's MCTS bot (`src/lib/bot`, 500 simulations per move, with its own call words between partners), run in its real TypeScript code through `bridge/bot_server.ts`. Slow, so a few hundred deals per comparison. Against `heuristic` it is roughly level (heuristic −0.35 ± 0.86 on only 20 deals).
+  - `ts:500`: the app's MCTS bot (`app/src/lib/bot`, 500 simulations per move, with its own call words between partners), run in its real TypeScript code through `bridge/bot_server.ts`. Slow, so a few hundred deals per comparison. Against `heuristic` it is roughly level (heuristic −0.35 ± 0.86 on only 20 deals).
   - earlier checkpoints of the same run, to measure progress within a run.
 - **Command:** `python -m becaccino.evaluate --x SPEC --y SPEC --deals N [--chunk C] [--seed S]`. Agent specs are listed in `README.md`.
 - **Caveat:** there is no human benchmark. All strength claims are relative to the opponents above.
@@ -92,7 +92,7 @@ Commands: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt:search:k=128,p
 - **Export** (`scripts/export_web.py`): trunk, card head and briscola head as float16, 4.3 MB; the hidden-hand head is left out.
 - **Runtime** (`web/rlBot.ts`): the observation encoder and the forward pass in plain TypeScript, a few milliseconds per move, no search.
 - **Check against Python** (`scripts/check_web_export.py`, positions reached by sampling from the policy): 9025 decisions over 300 hands, 1 different card (a near-tie from the float16 rounding); a second run of 3021 decisions, 0 different.
-- **Check through the real engine:** six full matches to 31 played with `src/lib/becaccinoEngine.ts`, network pair against MCTS pair: 5 wins, 197–166 points.
+- **Check through the real engine:** six full matches to 31 played with the app's engine (`app/src/lib/becaccinoEngine.ts`), network pair against MCTS pair: 5 wins, 197–166 points.
 - **UI:** `web/` is a local-only version of the app's game against bots. It imports the app's screens, engine and assets unchanged and routes the bots' decisions to the network (`?bot=mcts` for the original bot).
 
 **Conclusion:** the web bot plays the same cards as the Python network. The weights file is not versioned.

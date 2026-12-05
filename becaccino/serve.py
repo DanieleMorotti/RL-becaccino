@@ -1,4 +1,4 @@
-"""Local HTTP server that plays network + search for the web UI (`rl/web`).
+"""Local HTTP server that plays network + search for the web UI (`web/`).
 
     python -m becaccino.serve --ckpt runs/v2/latest.pt            # network + search
     python -m becaccino.serve --ckpt runs/v2/latest.pt --plain    # network only

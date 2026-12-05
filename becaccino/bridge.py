@@ -1,6 +1,6 @@
 """Lets the Python arena play against the existing TypeScript bot (src/lib/bot).
 
-A pool of Node workers runs rl/bridge/bot_server.ts; each decision of the TS bot is a
+A pool of Node workers runs bridge/bot_server.ts; each decision of the TS bot is a
 JSON request built from the VecEnv state.  Seat mapping: the TS engine advances
 playerOrder backwards, the simulator forwards, so  ts_index = (-seat) % 4  (teams are
 preserved: even indices are one team in both).
@@ -17,14 +17,14 @@ import torch
 
 from .venv import SUITS, VecEnv, card_id, card_name
 
-REPO = Path(__file__).resolve().parents[2]
+RL = Path(__file__).resolve().parents[1]
 
 
 class _Worker:
     def __init__(self):
         self.proc = subprocess.Popen(
-            [str(REPO / "node_modules/.bin/tsx"), str(REPO / "rl/bridge/bot_server.ts")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, cwd=str(REPO),
+            [str(RL / "node_modules/.bin/tsx"), str(RL / "bridge/bot_server.ts")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, cwd=str(RL),
         )
         self.lock = threading.Lock()
 

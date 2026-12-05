@@ -185,7 +185,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate")
     g.add_argument("--base", required=True)
-    g.add_argument("--out", required=True, help="directory for the shards (relative to rl/ or absolute)")
+    g.add_argument("--out", required=True, help="directory for the shards (relative to the project root or absolute)")
     g.add_argument("--hands", type=int, default=2048)
     g.add_argument("--batch", type=int, default=64, help="hands played together, one shard each")
     g.add_argument("--k", type=int, default=128)

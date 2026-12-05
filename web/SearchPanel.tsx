@@ -1,7 +1,7 @@
 // Panel of the RL UI (not part of the app): how each bot plays, network alone or network + search,
 // and the search settings. Changes apply from the bot's next move.
 import { useState } from "react";
-import type { LocalPlayer } from "../../src/lib/becaccinoEngine";
+import type { LocalPlayer } from "../app/src/lib/becaccinoEngine";
 import { BotSearchSettings, PRESETS, estimatedSeconds } from "./searchBot";
 
 interface Props {

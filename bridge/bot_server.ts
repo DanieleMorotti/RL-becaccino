@@ -1,10 +1,10 @@
 // Exposes the web app's bots over stdin/stdout JSON lines, so the Python arena can play against
 // the *real* TypeScript code: the PUCT bot (default) or the exported network (`bot: "rl"`).
-//   node_modules/.bin/tsx rl/bridge/bot_server.ts
+//   node_modules/.bin/tsx bridge/bot_server.ts
 import * as fs from "node:fs";
 import * as readline from "node:readline";
-import { LocalMatchSnapshot, LocalPlayer, Team } from "../../src/lib/becaccinoEngine";
-import { DEFAULT_BOT_SETTINGS, chooseBotAction } from "../../src/lib/bot/becaccinoBot";
+import { LocalMatchSnapshot, LocalPlayer, Team } from "../app/src/lib/becaccinoEngine";
+import { DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
 import { RlModel, chooseRlBotAction } from "../web/rlBot";
 
 interface Entry {
@@ -30,7 +30,7 @@ interface Request {
 let rlModel: RlModel | null = null;
 function getRlModel() {
   if (!rlModel) {
-    const file = fs.readFileSync("rl/web/becaccino-rl.bin");
+    const file = fs.readFileSync("web/becaccino-rl.bin");
     rlModel = new RlModel(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
   }
   return rlModel;
