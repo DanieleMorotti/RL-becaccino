@@ -5,6 +5,7 @@
 // macOS/Linux layout); RL_PYTHON picks another interpreter, RL_CKPT another checkpoint.
 import { ChildProcess, spawn } from "child_process";
 import fs from "fs";
+import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import tailwindcss from "@tailwindcss/vite";
@@ -13,6 +14,7 @@ import { Plugin, defineConfig } from "vite";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const rl = path.resolve(here, "..");
+const PORT = 8765; // python -m becaccino.serve
 
 function searchServer(): Plugin {
   let child: ChildProcess | null = null;
@@ -20,6 +22,15 @@ function searchServer(): Plugin {
     name: "becaccino-search-server",
     apply: "serve",
     configureServer(server) {
+      // Until the Python server answers, requests for it are answered here (503), instead of being
+      // proxied to a closed port: loading torch and the network takes a few seconds.
+      let ready = false;
+      server.middlewares.use((req, res, next) => {
+        if (ready || !req.url?.startsWith("/rl-api")) return next();
+        res.statusCode = 503;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ starting: child !== null }));
+      });
       // RL_PYTHON overrides; otherwise the project's .venv (Windows or Unix layout)
       const candidates = process.env.RL_PYTHON
         ? [process.env.RL_PYTHON]
@@ -32,6 +43,25 @@ function searchServer(): Plugin {
         return;
       }
       child = spawn(python, ["-m", "becaccino.serve", "--ckpt", ckpt], { cwd: rl, stdio: "inherit" });
+      child.on("exit", () => {
+        child = null;
+        ready = false;
+      });
+      const poll = () => {
+        if (!child) return;
+        const retry = () => setTimeout(poll, 500);
+        http
+          .get({ host: "127.0.0.1", port: PORT, path: "/health", timeout: 1000 }, (r) => {
+            r.resume();
+            if (r.statusCode === 200) ready = true;
+            else retry();
+          })
+          .on("timeout", function (this: http.ClientRequest) {
+            this.destroy();
+          })
+          .on("error", retry);
+      };
+      poll();
       const stop = () => {
         child?.kill();
         child = null;
@@ -58,6 +88,6 @@ export default defineConfig({
     host: "127.0.0.1",
     fs: { allow: [rl] },
     // network + search from the local Python server (python -m becaccino.serve)
-    proxy: { "/rl-api": { target: "http://127.0.0.1:8765", rewrite: (p) => p.replace(/^\/rl-api/, "") } },
+    proxy: { "/rl-api": { target: `http://127.0.0.1:${PORT}`, rewrite: (p) => p.replace(/^\/rl-api/, "") } },
   },
 });

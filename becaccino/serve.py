@@ -18,6 +18,14 @@ the search samples its own deals from what the player has seen.
 """
 from __future__ import annotations
 
+import signal
+import sys
+
+if __name__ == "__main__":
+    # Ctrl+C in the terminal also reaches this process (started by `npm run ui`): exit quietly,
+    # also while torch is still loading
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+
 import argparse
 import json
 import time
@@ -138,7 +146,8 @@ def main():
             pass
 
     print(f"serving {player.name} from {args.ckpt} on http://127.0.0.1:{args.port}", flush=True)
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    with HTTPServer(("127.0.0.1", args.port), Handler) as httpd:
+        httpd.serve_forever()
 
 
 if __name__ == "__main__":

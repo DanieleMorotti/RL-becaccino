@@ -36,18 +36,19 @@ function cardName(id: number) {
   return `${SUIT_KEYS[Math.floor(id / 10)]}-${RANK_KEYS[id % 10]}`;
 }
 
-/** Name of the agent the server plays, or null if the server does not answer within `waitMs`
- * (the dev server starts it together with the UI, and loading the network takes a few seconds). */
-export async function searchServerInfo(waitMs = 15000): Promise<string | null> {
+/** Name of the agent the server plays, or null if there is none. The dev server starts it together
+ * with the UI and answers 503 {starting: true} while it loads (slower on some machines), so wait
+ * for it up to `waitMs`; any other answer means no server (not started, or a static build). */
+export async function searchServerInfo(waitMs = 60000): Promise<string | null> {
   const until = Date.now() + waitMs;
   for (;;) {
     try {
       const response = await fetch(`${API}/health`);
-      if (response.ok) {
-            return ((await response.json()) as { agent: string }).agent;
-      }
+      if (response.ok) return ((await response.json()) as { agent: string }).agent;
+      const starting = response.status === 503 && ((await response.json()) as { starting?: boolean }).starting;
+      if (!starting) return null;
     } catch {
-      // not up yet
+      // not reachable yet
     }
     if (Date.now() > until) return null;
     await new Promise((resolve) => setTimeout(resolve, 1000));
