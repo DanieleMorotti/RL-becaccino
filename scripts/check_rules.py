@@ -1,11 +1,12 @@
 """Replays hands produced by the real TypeScript engine inside VecEnv and checks that
 turn order, legal moves, trick winners and scores are identical.
 
-    npx tsx bridge/gen_games.ts 2000 > /tmp/games.jsonl
-    python scripts/check_rules.py /tmp/games.jsonl
+    npx tsx bridge/gen_games.ts 2000 > games.jsonl
+    python scripts/check_rules.py games.jsonl
 """
 import json
 import sys
+from pathlib import Path
 
 import torch
 
@@ -18,7 +19,9 @@ def ts_to_seat(i: int) -> int:
 
 
 def main(path: str, device: str = "cpu"):
-    games = [json.loads(line) for line in open(path)]
+    raw = Path(path).read_bytes()  # Windows PowerShell 5 redirects with ">" as UTF-16
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    games = [json.loads(line) for line in text.splitlines() if line.strip()]
     n = len(games)
     owner = torch.zeros(n, 40, dtype=torch.long)
     chooser = torch.zeros(n, dtype=torch.long)

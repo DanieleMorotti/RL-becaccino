@@ -54,7 +54,9 @@ npm run ui
 # open http://localhost:3001
 #   ?bot=rl         network alone in the browser
 #   ?bot=mcts       the app's original bot
-# RL_CKPT=runs/<run>/latest.pt before the command picks another checkpoint
+# RL_CKPT picks another checkpoint, RL_PYTHON another Python interpreter (default: the .venv)
+#   macOS / Linux:        RL_CKPT=runs/<run>/latest.pt npm run ui
+#   Windows PowerShell:   $env:RL_CKPT="runs/<run>/latest.pt"; npm run ui
 ```
 
 The "Bot" button (bottom left) sets how each bot plays: network alone or network + search, and the
@@ -66,18 +68,26 @@ cards played this hand). The weights for the browser (`web/becaccino-rl.bin`, 4.
 versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
-.venv/bin/python scripts/export_web.py runs/v2/latest.pt
-.venv/bin/python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
+python scripts/export_web.py runs/v2/latest.pt
+python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
 ```
 
 The bots never say a call word and do not read yours.
 
 ## Setup
 
+Python 3.10 or newer and Node 20 or newer. The environment must be called `.venv`, in the project
+root, for `npm run ui` to find it (or point `RL_PYTHON` to another interpreter).
+
 ```bash
-uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+python -m venv .venv
+# activate it: macOS / Linux  source .venv/bin/activate
+#              Windows        .venv\Scripts\activate
+pip install -r requirements.txt   # for an NVIDIA GPU, install torch first as shown on pytorch.org
 npm install   # web UI, and the bridge to the app's TypeScript bot and engine
 ```
+
+The commands below assume the environment is active.
 
 Trained weights are not versioned. To play, put the network in `runs/v2/` (`ckpt_01200.pt`, also as
 `latest.pt`, the UI's default) and the browser export in `web/becaccino-rl.bin` (or rebuild it with
@@ -87,33 +97,34 @@ Trained weights are not versioned. To play, put the network in `runs/v2/` (`ckpt
 
 ```bash
 # play in the terminal: you are South, partner and opponents are the bot
-.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt            # raw network
-.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt --search   # with search, slower
-.venv/bin/python -m becaccino.play --ckpt runs/v2/latest.pt --hint     # shows the bot's move for your seat
+python -m becaccino.play --ckpt runs/v2/latest.pt            # raw network
+python -m becaccino.play --ckpt runs/v2/latest.pt --search   # with search, slower
+python -m becaccino.play --ckpt runs/v2/latest.pt --hint     # shows the bot's move for your seat
 
 # train (resumable)
-.venv/bin/python -m becaccino.train --run v3 --iters 1200
-.venv/bin/python -m becaccino.train --run v3b --iters 2000 --resume runs/v2/latest.pt --lr 1e-4 --ent 0.005
+python -m becaccino.train --run v3 --iters 1200
+python -m becaccino.train --run v3b --iters 2000 --resume runs/v2/latest.pt --lr 1e-4 --ent 0.005
 
 # evaluate any two agents head to head
-.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y heuristic --deals 8000
-.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt --y ts:500 --deals 300 --chunk 60
-.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt:search:k=128,pool=2048 --y runs/v2/latest.pt --deals 200 --chunk 50
-.venv/bin/python -m becaccino.evaluate --x runs/v2/latest.pt+heuristic --y heuristic --deals 8000   # mixed team
+python -m becaccino.evaluate --x runs/v2/latest.pt --y heuristic --deals 8000
+python -m becaccino.evaluate --x runs/v2/latest.pt --y ts:500 --deals 300 --chunk 60
+python -m becaccino.evaluate --x runs/v2/latest.pt:search:k=128,pool=2048 --y runs/v2/latest.pt --deals 200 --chunk 50
+python -m becaccino.evaluate --x runs/v2/latest.pt+heuristic --y heuristic --deals 8000   # mixed team
 
 # per-card values with all hands visible, for a cheaper search (experiment B3)
-.venv/bin/python -m becaccino.oracle_q --base runs/v2/latest.pt --run b3_oracle_q --iters 120
+python -m becaccino.oracle_q --base runs/v2/latest.pt --run b3_oracle_q --iters 120
 
 # learning from the search's choices (experiment B4)
-.venv/bin/python -m becaccino.distill generate --base runs/v2/latest.pt --out runs/b4_data --hands 512 --seed 1
-.venv/bin/python -m becaccino.distill train --base runs/v2/latest.pt --data runs/b4_data --target soft --tau 1
+python -m becaccino.distill generate --base runs/v2/latest.pt --out runs/b4_data --hands 512 --seed 1
+python -m becaccino.distill train --base runs/v2/latest.pt --data runs/b4_data --target soft --tau 1
 
 # MLP vs transformer on the same supervised data (experiment E-T1)
-.venv/bin/python -m becaccino.arch_test gen --base runs/v2/latest.pt --out runs/et1/data.pt --hands 10000
-.venv/bin/python -m becaccino.arch_test fit --data runs/et1/data.pt --model tf --d 192 --layers 5
+python -m becaccino.arch_test gen --base runs/v2/latest.pt --out runs/et1/data.pt --hands 10000
+python -m becaccino.arch_test fit --data runs/et1/data.pt --model tf --d 192 --layers 5
 
 # check the Python simulator against the TypeScript engine
-node_modules/.bin/tsx bridge/gen_games.ts 3000 > /tmp/games.jsonl && .venv/bin/python scripts/check_rules.py /tmp/games.jsonl
+npx tsx bridge/gen_games.ts 3000 > games.jsonl
+python scripts/check_rules.py games.jsonl
 ```
 
 Agent specs for `evaluate`: `random`, `heuristic`, `ts[:iterations]` (the app's bot in `app/`, run

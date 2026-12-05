@@ -23,8 +23,9 @@ RL = Path(__file__).resolve().parents[1]
 class _Worker:
     def __init__(self):
         self.proc = subprocess.Popen(
-            [str(RL / "node_modules/.bin/tsx"), str(RL / "bridge/bot_server.ts")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, cwd=str(RL),
+            # node + tsx's own entry point: the same on Windows, macOS and Linux
+            ["node", str(RL / "node_modules" / "tsx" / "dist" / "cli.mjs"), str(RL / "bridge" / "bot_server.ts")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, cwd=str(RL),
         )
         self.lock = threading.Lock()
 

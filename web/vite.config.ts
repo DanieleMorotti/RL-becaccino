@@ -1,7 +1,8 @@
 // Local copy of the game for playing against the trained network:
 //   npm run ui   (= vite -c web/vite.config.ts)   ->  http://localhost:3001
 // The dev server also starts the Python server that plays network + search for the bots
-// (python -m becaccino.serve), and stops it on exit. RL_CKPT picks another checkpoint.
+// (python -m becaccino.serve), and stops it on exit. It uses the project's .venv (Windows or
+// macOS/Linux layout); RL_PYTHON picks another interpreter, RL_CKPT another checkpoint.
 import { ChildProcess, spawn } from "child_process";
 import fs from "fs";
 import path from "path";
@@ -19,10 +20,15 @@ function searchServer(): Plugin {
     name: "becaccino-search-server",
     apply: "serve",
     configureServer(server) {
-      const python = path.join(rl, ".venv/bin/python");
-      const ckpt = path.resolve(rl, process.env.RL_CKPT ?? "runs/v2/latest.pt");
-      if (!fs.existsSync(python) || !fs.existsSync(ckpt)) {
-        server.config.logger.warn(`search server not started (missing ${fs.existsSync(python) ? ckpt : python}): bots use the network alone`);
+      // RL_PYTHON overrides; otherwise the project's .venv (Windows or Unix layout)
+      const candidates = process.env.RL_PYTHON
+        ? [process.env.RL_PYTHON]
+        : [path.join(rl, ".venv", "Scripts", "python.exe"), path.join(rl, ".venv", "bin", "python")];
+      const python = candidates.find((p) => fs.existsSync(p) || !path.isAbsolute(p));
+      const ckpt = path.resolve(rl, process.env.RL_CKPT ?? path.join("runs", "v2", "latest.pt"));
+      if (!python || !fs.existsSync(ckpt)) {
+        const missing = python ? ckpt : candidates.join(" or ") + (process.env.RL_PYTHON ? "" : " (or set RL_PYTHON)");
+        server.config.logger.warn(`search server not started (missing ${missing}): bots use the network alone`);
         return;
       }
       child = spawn(python, ["-m", "becaccino.serve", "--ckpt", ckpt], { cwd: rl, stdio: "inherit" });

@@ -7,3 +7,4 @@ web/*.bin
 NOTES.md
 node_modules/
 dist/
+games.jsonl
