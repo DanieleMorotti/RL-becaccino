@@ -271,3 +271,32 @@ Times on 2 CPU threads. Timing of S1 alone: weighting 241 ms, play-outs 119 ms p
 Training time for 360k × 10: MLP 512 × 3 1 minute, transformer d 192 27 minutes; 1.44M × 6: 65 minutes. The MLPs stop improving and overfit within 10 epochs; the large transformer was still improving slowly at the end of every run.
 
 **Conclusion:** at the same size and data the transformer reads the hidden hands clearly better than the MLP, and with 1.44M positions it goes beyond E1's own head (0.904 against 0.940, i.e. 23% more of the gap from guessing closed), even though that head was trained on far more positions during RL; with enough training it also imitates E1's card better than an MLP does. The price is about 30 times the compute per forward pass, which makes a full self-play training with it about ten times longer and rules it out for the search's play-outs. It fits where it is called once per decision: as the hidden-card model that proposes the deals for the search (saved in `runs/et1/tf_d192_L5.pt`).
+
+### E-A1 — Cheaper ways to a better MLP, same supervised benchmark (`becaccino/arch_test.py`) — read features and side-suit swapping help, width needs more data
+
+**Question:** which changes to the MLP read the hidden hands better without the transformer's cost? Same data, targets and held-out hands as E-T1 (1.6M positions, 1.44M for training), MLPs only.
+
+- **Variants** (`fit` options): shape (`--width`, `--blocks`); gated blocks, SwiGLU with 2/3 hidden width at the same parameters (`--block glu`); the same blocks applied twice or one block six times (`--repeat`); a random permutation of the three side suits per position, exact since the briscola is always suit 0 (`--augment`); extra training-only targets: next card of each other player, who wins the current trick, share of the points still to come for the player's team (`--aux`); without the hidden-card target (`--belief-weight 0`); read features worked out from the play so far and appended to the input (`--read`): per other player and suit, cards played, leads, high leads, discards, points thrown on a trick the partner was winning, points given to the opponents, the highest rank still possible after following low on a trick the opponents were winning, and per hidden card whether a void or that ceiling rules it out for each player.
+- **Commands:** `python -m becaccino.arch_test sweep --data runs/et1/data_big.pt --grid runs/ea1/grid.txt --log runs/ea1/results.jsonl`, one line of `fit` options per model. Two seeds of the reference differ by 0.0005 in error and 0.1% in agreement.
+
+| Model | Parameters | Epochs | Hidden cards: error | Hidden cards: right | Agrees with E1 | Forward, 4096 positions (GPU) |
+|---|---|---|---|---|---|---|
+| MLP 512 × 3 (reference) | 2.2M | 4 | 0.970 | 47.5% | 86.5% | 9 ms |
+| 384 × 6 | 2.3M | 4 | 0.976 | 47.1% | 86.5% | 10 ms |
+| 256 × 12 | 1.9M | 4 | 0.985 | 46.5% | 85.5% | 9 ms |
+| 512 × 3, gated blocks | 2.2M | 4 | 0.975 | 47.2% | 86.8% | 9 ms |
+| 512 × 3, blocks applied twice | 2.2M | 4 | 0.972 | 47.3% | 86.7% | 14 ms |
+| 512 × 1, applied six times | 1.2M | 4 | 0.983 | 46.6% | 85.0% | 14 ms |
+| 512 × 3, extra targets (weight 1) | 2.2M | 4 | 0.983 | 46.7% | 83.3% | 9 ms |
+| 512 × 3, no hidden-card target | 2.2M | 4 | — | — | 85.8% | 9 ms |
+| 512 × 3 | 2.2M | 12 | 0.953 | 48.6% | 88.8% | 10 ms |
+| 512 × 3, read features | 2.4M | 12 | 0.946 | 49.1% | 88.7% | 20 ms |
+| 512 × 3, side suits swapped | 2.2M | 12 | 0.946 | 49.0% | 86.5% | 9 ms |
+| 512 × 3, extra targets (weight 0.2) | 2.2M | 12 | 0.953 | 48.6% | 88.5% | 9 ms |
+| 512 × 6 | 3.8M | 12 | 0.952 | 48.8% | 89.3% | 14 ms |
+| 1024 × 3 | 7.6M | 4 / 12 | 0.954 / 0.958 | 48.5% / 48.9% | 88.6% / 89.3% | 25 ms |
+| 1024 × 3, read features, side suits swapped | 7.9M | 12 | **0.927** | **50.2%** | 87.0% | 36 ms |
+
+The forward time with read features includes computing them from the observation in Python; inside the simulator they would cost about as much as the existing features. Agreement with E1 drops with swapped suits because E1 never saw them and its choices depend on the suits' labels where the suits are equivalent; it is not a measure of play there.
+
+**Conclusion:** at 4 epochs the comparison mostly measured learning speed: three times the epochs gives the reference as much as doubling its width did. With enough training, more depth or width alone adds little to reading the hidden hands, and 1024 × 3 begins to overfit 1.44M positions; gated blocks, repeated blocks and the extra targets give nothing, while the hidden-card target does help the choice of card. What helps is information and data: the read features and the swapped side suits each lower the error by 0.007 on top of the longer training, and on the wide network together they reach 0.927: better than E1's own head (0.940), about halfway from the plain MLP (0.953) to the transformer (0.904), at about a twentieth of the transformer's compute. Next: a PPO run with read features computed in the simulator and side-suit swapping, on a wider network.
