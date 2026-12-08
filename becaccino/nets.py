@@ -4,6 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from .features import READ_DIM, read_features
 from .venv import ACTOR_DIM, CRITIC_EXTRA
 
 NEG = -1e9
@@ -37,30 +38,39 @@ class Trunk(nn.Module):
 
 
 class Actor(nn.Module):
-    def __init__(self, width: int = 512, blocks: int = 3):
+    """`read`: the read features (features.py) are worked out from the observation and appended to it,
+    inside the network, so every caller passes the plain observation."""
+
+    def __init__(self, width: int = 512, blocks: int = 3, read: bool = False):
         super().__init__()
         self.cfg = {"width": width, "blocks": blocks}
-        self.trunk = Trunk(ACTOR_DIM, width, blocks)
+        if read:
+            self.cfg["read"] = True  # older checkpoints have no key: plain observation
+        self.read = read
+        self.trunk = Trunk(ACTOR_DIM + (READ_DIM if read else 0), width, blocks)
         self.card_head = nn.Linear(width, 40)
         self.trump_head = nn.Linear(width, 1)
         self.belief_head = nn.Linear(width, CRITIC_EXTRA)  # auxiliary: who holds each unseen card
         nn.init.normal_(self.card_head.weight, std=0.01)
         nn.init.normal_(self.trump_head.weight, std=0.01)
 
+    def inputs(self, obs: torch.Tensor) -> torch.Tensor:
+        return torch.cat([obs, read_features(obs)], dim=-1) if self.read else obs
+
     def forward(self, obs: torch.Tensor, legal: torch.Tensor) -> torch.Tensor:
         """Masked card logits [B, 40]."""
-        return self.card_head(self.trunk(obs)).float().masked_fill(~legal, NEG)
+        return self.card_head(self.trunk(self.inputs(obs))).float().masked_fill(~legal, NEG)
 
     def policy_and_belief(self, obs: torch.Tensor, legal: torch.Tensor):
         """Masked card logits [B, 40] and belief logits [B, 40, 3] over (next, partner, previous)."""
-        h = self.trunk(obs)
+        h = self.trunk(self.inputs(obs))
         logits = self.card_head(h).float().masked_fill(~legal, NEG)
         return logits, self.belief_head(h).float().view(-1, 40, 3)
 
     def trump_logits(self, cand_obs: torch.Tensor) -> torch.Tensor:
         """cand_obs [B, 4, D]: the chooser's observation under each candidate trump -> [B, 4]."""
         b = cand_obs.shape[0]
-        return self.trump_head(self.trunk(cand_obs.reshape(b * 4, -1))).view(b, 4)
+        return self.trump_head(self.trunk(self.inputs(cand_obs.reshape(b * 4, -1)))).view(b, 4)
 
 
 class Critic(nn.Module):

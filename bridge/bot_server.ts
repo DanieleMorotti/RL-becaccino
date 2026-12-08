@@ -30,7 +30,7 @@ interface Request {
 let rlModel: RlModel | null = null;
 function getRlModel() {
   if (!rlModel) {
-    const file = fs.readFileSync("web/becaccino-rl.bin");
+    const file = fs.readFileSync(process.env.RL_WEB_BIN ?? "web/becaccino-rl.bin"); // RL_WEB_BIN: test another export
     rlModel = new RlModel(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
   }
   return rlModel;

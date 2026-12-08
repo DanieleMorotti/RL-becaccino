@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from .agents import HeuristicAgent, NNAgent, trump_candidates
 from .arena import play_duplicate
 from .device import pick_device
+from .features import random_side_suits, swap_cards, swap_obs
 from .nets import Actor, Critic, load_checkpoint, save_checkpoint
 from .venv import ACTOR_DIM, CRITIC_EXTRA, VecEnv
 
@@ -44,6 +45,9 @@ def parse_args():
     p.add_argument("--ent", type=float, default=0.02)
     p.add_argument("--ent-final", type=float, default=0.003)
     p.add_argument("--aux", type=float, default=0.3, help="weight of the hidden-hand prediction loss")
+    p.add_argument("--read", action="store_true", help="the actor also gets the read features (features.py)")
+    p.add_argument("--swap-critic", action="store_true",
+                   help="relabel the three side suits at random in the critic's minibatches (its targets do not change)")
     p.add_argument("--width", type=int, default=512)
     p.add_argument("--blocks", type=int, default=3)
     p.add_argument("--critic-width", type=int, default=0, help="0 = same as --width")
@@ -319,7 +323,12 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
             opt_a.step()
 
             cidx = perm_c[i * args.minibatch:(i + 1) * args.minibatch]
-            value = critic(batch["obs"][cidx], batch["extra"][cidx])
+            c_obs, c_extra = batch["obs"][cidx], batch["extra"][cidx]
+            if args.swap_critic:  # an equivalent position: same value, more varied inputs
+                src, inv, _ = random_side_suits(c_obs.shape[0], dev)
+                c_obs = swap_obs(c_obs, src, inv)
+                c_extra = swap_cards(c_extra.view(-1, 40, 3), src).reshape(c_extra.shape)
+            value = critic(c_obs, c_extra)
             v_loss = F.mse_loss(value, batch["ret"][cidx])
             opt_c.zero_grad(set_to_none=True)
             v_loss.backward()
@@ -350,11 +359,12 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
 
-    actor = Actor(args.width, args.blocks).to(dev)
+    payload = torch.load(args.resume or args.init, map_location=dev, weights_only=False) if (args.resume or args.init) else None
+    # a resumed run keeps the shape and inputs of its checkpoint
+    actor = (Actor(**payload["actor_cfg"]) if args.resume else Actor(args.width, args.blocks, read=args.read)).to(dev)
     critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks).to(dev)
     start_iter = 0
-    if args.resume or args.init:
-        payload = torch.load(args.resume or args.init, map_location=dev, weights_only=False)
+    if payload is not None:
         actor.load_state_dict(payload["actor"], strict=False)
         critic.load_state_dict(payload["critic"])
     if args.resume:

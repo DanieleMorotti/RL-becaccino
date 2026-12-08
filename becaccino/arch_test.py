@@ -40,15 +40,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .device import pick_device
+from .features import (G0, PERMS, READ_DIM, history, random_side_suits, read_features, swap_cards, swap_obs,
+                       trick_strength)
 from .nets import NEG, ResBlock, load_checkpoint
 from .search import trump_candidates
 from .venv import ACTOR_DIM, CARD_F, RANK_UNITS, VecEnv
 
 RL = Path(__file__).resolve().parents[1]
 G_DIM = ACTOR_DIM - 40 * CARD_F
-G0 = 40 * CARD_F                      # start of the game-level features
-SUIT_SLICES = [(G0, 4, 1), (G0 + 22, 4, 3), (G0 + 41, 4, 1), (G0 + 45, 4, 1)]  # lead, voids x3, unseen, mine
-READ_DIM = 7 * 12 + 2 * 3 * 40
+MORE_DIM = 5 * 40 + 6 + 9 + 3 + 2 * 40 + 1 + 6 + 1 + 8 + 24 + 12 + 3
 
 
 def resolve(path: str) -> Path:
@@ -90,80 +90,108 @@ def gen(args):
     print(f"saved {data['obs'].shape[0]:,} positions to {out}")
 
 
-# ------------------------------------------------- history and derived inputs
-def history(obs):
-    """Card played at each step so far (-1 if not yet) and its player relative to the actor."""
-    b, dev = obs.shape[0], obs.device
-    cf = obs[:, :G0].view(b, 40, CARD_F)
-    played = cf[..., 3:7].sum(-1) > 0.5
-    rel = cf[..., 3:7].argmax(-1)
-    step = cf[..., 8:18].argmax(-1) * 4 + cf[..., 18:22].argmax(-1)
-    slot = torch.where(played, step, torch.full_like(step, 40))
-    card_at = torch.full((b, 41), -1, dtype=torch.long, device=dev)
-    card_at.scatter_(1, slot, torch.arange(40, device=dev).expand(b, 40))
-    rel_at = torch.zeros((b, 41), dtype=torch.long, device=dev)
-    rel_at.scatter_(1, slot, rel)
-    return card_at[:, :40], rel_at[:, :40]
+# ------------------------------------------------- derived inputs (read features: features.py)
 
+def more_features(obs):
+    """E-A2: certain deductions, the current trick, score and stakes, more signals (groups B-E).
 
-def trick_strength(card, valid):
-    """[..., 4] cards of a trick in play order -> strength of each card (trump = suit 0)."""
-    c = card.clamp(min=0)
-    suit, rank = c // 10, c % 10
-    lead = suit[..., :1]
-    st = torch.where(suit == 0, 20 + rank, torch.where(suit == lead, 10 + rank, torch.zeros_like(rank)))
-    return st.masked_fill(~valid, -1)
-
-
-def read_features(obs):
-    """Per-player signals worked out from the play so far (only what the actor has seen).
-
-    Per other player and suit: cards played, leads, high leads, discards, points thrown on a trick
-    the partner was winning, points given to the opponents, and the highest rank they can still
-    hold after following low on a trick the opponents were winning. Per hidden card and other
-    player: excluded by a void, above that ceiling.
+    B per hidden card: can be held by one / two of the other players, and the certain holder when
+      only one can (voids only, no guesses); per other player: cards it could hold minus cards in
+      its hand (0 = its hand is known) and that flag; per player and side suit: can cut (void in
+      the suit, not in trumps); per player: trumps it could hold.
+    C per card in my hand: takes the trick now; my team surely takes the trick if I play it (no
+      opponent still to play can beat the team's best card, given the voids); partner still to
+      play in this trick.
+    D each team's thirds modulo 3 (points are rounded down), points still out in total, and per
+      suit in the unseen cards and in my hand.
+    E per other player and suit: highest and lowest rank played; per other player: first suit
+      discarded, tricks where it beat its partner's winning card.
     """
     b, dev = obs.shape[0], obs.device
+    cf = obs[:, :G0].view(b, 40, CARD_F)
+    g = obs[:, G0:]
+    in_hand, unseen = cf[..., 0] > 0.5, cf[..., 2] > 0.5
+    csuit = torch.arange(40, device=dev) // 10
+    crank = torch.arange(40, device=dev) % 10
+    cunits = torch.tensor(RANK_UNITS, device=dev)[crank].float()
+    void = g[:, 22:34].view(b, 3, 4) > 0.5                       # players 1..3 (next, partner, previous)
+
+    # B: certain deductions
+    possible = unseen[:, None] & ~void[:, :, csuit]              # [b, 3, 40]
+    n_poss = possible.sum(1)
+    certain = possible & (n_poss == 1)[:, None]
+    played_by = cf[..., 3:7].sum(1)                              # [b, 4] cards played per relative seat
+    hand_size = 10 - played_by[:, 1:]
+    slack = possible.sum(2).float() - hand_size
+    can_cut = void[:, :, 1:] & ~void[:, :, :1]                   # [b, 3, 3]
+    trumps_possible = possible[:, :, :10].sum(2).float()          # [b, 3]
+
+    # C: the current trick
+    pos = g[:, 4:8].argmax(1)                                    # my position in the trick
+    has_best = cf[..., 24].sum(1) > 0.5
+    best = cf[..., 24].argmax(1)
+    bs, br = best // 10, best % 10
+    beats_best = ((csuit[None] == bs[:, None]) & (crank[None] > br[:, None])) | ((csuit[None] == 0) & (bs[:, None] != 0))
+    wins_now = in_hand & (beats_best | ~has_best[:, None])
+    best_rel = g[:, 37:41].argmax(1)
+    partner_best = has_best & (best_rel == 2)
+    # the team's best card after I play card c: c if it takes the trick, else the partner's card
+    team_card = torch.where(wins_now, torch.arange(40, device=dev)[None].expand(b, 40), best[:, None].expand(b, 40))
+    team_ok = wins_now | partner_best[:, None]
+    ts, tr = team_card // 10, team_card % 10
+    higher = (csuit[None, None, :] == ts[:, :, None]) & (crank[None, None, :] > tr[:, :, None])   # [b, 40 c, 40 c']
+    sure = in_hand & team_ok
+    for k in (1, 3):                                             # opponents: next and previous
+        after_me = (pos + k) <= 3
+        poss_k = possible[:, k - 1]                              # [b, 40]
+        beat_same = (higher & poss_k[:, None, :]).any(2)         # follows with a higher card of that suit
+        beat_cut = (ts != 0) & (trumps_possible[:, k - 1] > 0)[:, None]
+        sure = sure & ~(after_me[:, None] & (beat_same | beat_cut))
+    partner_after = (pos <= 1).float()[:, None]
+
+    # D: score and stakes
+    my_u = (g[:, 34] * 35).round().long()
+    opp_u = (g[:, 35] * 35).round().long()
+    mod3 = torch.cat([F.one_hot(my_u % 3, 3), F.one_hot(opp_u % 3, 3)], 1).float()
+    left = ((35 - my_u - opp_u).float() / 35)[:, None]
+    unseen_units = (unseen.float() * cunits).view(b, 4, 10).sum(2) / 8
+    hand_units = (in_hand.float() * cunits).view(b, 4, 10).sum(2) / 8
+
+    # E: more signals from the play so far
     card, rel = history(obs)
     valid = card >= 0
     c = card.clamp(min=0)
     suit, rank = c // 10, c % 10
-    units = torch.tensor(RANK_UNITS, device=dev)[rank].float()
+    seat = F.one_hot(rel, 4).bool() & valid[..., None]           # [b, 40 steps, 4]
+    soh = F.one_hot(suit, 4).bool()
+    m = seat[:, :, :, None] & soh[:, :, None, :]                 # [b, 40, 4, 4]
+    r = rank[:, :, None, None].float()
+    hi = torch.where(m, r, torch.full_like(r.expand_as(m), -1.0)).amax(1)[:, 1:]
+    hi = torch.where(hi < 0, hi, hi / 9)                         # -1 = none played
+    lo = torch.where(m, r, torch.full_like(r.expand_as(m), 10.0)).amin(1)[:, 1:]
+    lo = torch.where(lo > 9, torch.full_like(lo, -1.0), lo / 9)
     st = trick_strength(card.view(b, 10, 4), valid.view(b, 10, 4))
     cm, ci = torch.cummax(st, dim=2)
     best_before = torch.cat([torch.full_like(cm[..., :1], -1), cm[..., :-1]], 2).view(b, 40)
     best_idx = torch.cat([torch.zeros_like(ci[..., :1]), ci[..., :-1]], 2)
-    best_card = card.view(b, 10, 4).gather(2, best_idx).view(b, 40).clamp(min=0)
-    best_rel = rel.view(b, 10, 4).gather(2, best_idx).view(b, 40)
-    pos = torch.arange(40, device=dev) % 4
+    best_rel_b = rel.view(b, 10, 4).gather(2, best_idx).view(b, 40)
+    later = valid & (torch.arange(40, device=dev) % 4 >= 1)
     lead = suit.view(b, 10, 4)[..., :1].expand(b, 10, 4).reshape(b, 40)
-    later = valid & (pos >= 1)
-    beat = st.view(b, 40) > best_before
-    partner_win = later & ((best_rel - rel) % 2 == 0)
-    opp_win = later & ((best_rel - rel) % 2 == 1)
-    followed = suit == lead
-    ceil_event = later & followed & ~beat & opp_win & (best_card // 10 == lead)
-    led = valid & (pos == 0)
-    seat = F.one_hot(rel, 4).float() * valid[..., None]
-    soh = F.one_hot(suit, 4).float()
+    discard = later & (suit != lead) & (suit != 0)
+    step = torch.arange(40, device=dev)[None, :, None].expand(b, 40, 4)
+    first = torch.where(discard[..., None] & seat, step, torch.full_like(step, 99)).amin(1)   # [b, 4]
+    first_suit = suit.gather(1, first.clamp(max=39))
+    first_disc = F.one_hot(first_suit, 4).float() * (first < 99)[..., None]
+    overtook = later & (st.view(b, 40) > best_before) & ((best_rel_b - rel) % 4 == 2)
+    overtook_n = (seat & overtook[..., None]).sum(1)[:, 1:].float() / 10
 
-    def agg(x):
-        return torch.einsum("bs,bsk,bsu->bku", x.float(), seat, soh)[:, 1:]
-
-    counts = [agg(valid) / 10, agg(led) / 10, agg(led & (rank >= 7)) / 10,
-              agg(valid & ~followed & (suit != 0)) / 10,
-              agg(units * (partner_win & ~beat)) / 9, agg(units * (opp_win & ~beat)) / 9]
-    mask = (seat[:, :, :, None] * soh[:, :, None, :]).bool() & ceil_event[:, :, None, None]
-    ceil = torch.where(mask, (best_card % 10)[:, :, None, None].float(), torch.full_like(mask, 9, dtype=torch.float))
-    ceil = ceil.amin(1)[:, 1:]                                       # [b, 3 players, 4 suits]
-    unseen = obs[:, :G0].view(b, 40, CARD_F)[..., 2] > 0.5
-    csuit = torch.arange(40, device=dev) // 10
-    crank = (torch.arange(40, device=dev) % 10).float()
-    void = obs[:, G0 + 22:G0 + 34].view(b, 3, 4) > 0.5
-    excluded = void[:, :, csuit] & unseen[:, None]
-    above = (crank > ceil[:, :, csuit]) & unseen[:, None]
-    return torch.cat([torch.stack(counts, 1).reshape(b, 72), ceil.reshape(b, 12) / 9,
-                      excluded.reshape(b, 120).float(), above.reshape(b, 120).float()], 1)
+    return torch.cat([
+        (unseen & (n_poss == 1)).float(), (unseen & (n_poss == 2)).float(), certain.reshape(b, 120).float(),
+        slack / 10, (slack == 0).float(), can_cut.reshape(b, 9).float(), trumps_possible / 10,
+        wins_now.float(), sure.float(), partner_after,
+        mod3, left, unseen_units, hand_units,
+        hi.reshape(b, 12), lo.reshape(b, 12), first_disc[:, 1:].reshape(b, 12), overtook_n,
+    ], 1)
 
 
 @torch.no_grad()
@@ -204,27 +232,13 @@ def future_targets(data, chunk=65536):
     return {"next": nxt.to(torch.int8), "win": win.to(torch.int8), "value": value.half()}
 
 
-PERMS = torch.tensor([[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1]])
-
-
 def swap_suits(d):
     """Random permutation of the three side suits per position (the trump stays suit 0)."""
-    obs = d["obs"]
-    b, dev = obs.shape[0], obs.device
-    p = PERMS.to(dev)[torch.randint(6, (b,), device=dev)]             # old suit -> new suit
-    c = torch.arange(40, device=dev)
-    dst = p[:, c // 10] * 10 + c % 10                                 # new id of each old card
-    src = dst.argsort(1)                                              # old card at each new id
-    inv = p.argsort(1)                                                # old suit at each new suit
+    src, inv, dst = random_side_suits(d["obs"].shape[0], d["obs"].device)
     out = dict(d)
-    cards = obs[:, :G0].view(b, 40, CARD_F).gather(1, src[..., None].expand(b, 40, CARD_F)).reshape(b, G0)
-    g = obs[:, G0:].clone()
-    for start, n, reps in SUIT_SLICES:
-        blk = obs[:, start:start + n * reps].view(b, reps, n)
-        g[:, start - G0:start - G0 + n * reps] = blk.gather(2, inv[:, None].expand(b, reps, n)).reshape(b, n * reps)
-    out["obs"] = torch.cat([cards, g], 1)
+    out["obs"] = swap_obs(d["obs"], src, inv)
     for k in ("legal", "holder", "hidden", "pi"):
-        out[k] = d[k].gather(1, src)
+        out[k] = swap_cards(d[k], src)
     if "next" in d:
         nx = d["next"].long()
         out["next"] = torch.where(nx >= 0, dst.gather(1, nx.clamp(min=0)), nx)
@@ -253,10 +267,11 @@ class MLPNet(nn.Module):
     `repeat` applies the same blocks several times (more computation, no more parameters); `read`
     appends the read features to the input; `aux` adds training-only heads."""
 
-    def __init__(self, width: int, blocks: int, block: str = "res", repeat: int = 1, read: bool = False, aux: bool = False):
+    def __init__(self, width: int, blocks: int, block: str = "res", repeat: int = 1, read: bool = False, aux: bool = False,
+                 more: bool = False):
         super().__init__()
-        self.read, self.repeat = read, repeat
-        self.inp = nn.Linear(ACTOR_DIM + (READ_DIM if read else 0), width)
+        self.read, self.more, self.repeat = read, more, repeat
+        self.inp = nn.Linear(ACTOR_DIM + (READ_DIM if read else 0) + (MORE_DIM if more else 0), width)
         self.blocks = nn.ModuleList([(ResBlock if block == "res" else GLUBlock)(width) for _ in range(blocks)])
         self.norm = nn.LayerNorm(width)
         self.card_head = nn.Linear(width, 40)
@@ -264,7 +279,7 @@ class MLPNet(nn.Module):
         self.aux_head = nn.Linear(width, 120 + 4 + 1) if aux else None
 
     def forward(self, obs, legal, with_aux=False):
-        x = torch.cat([obs, read_features(obs)], 1) if self.read else obs
+        x = torch.cat([obs] + ([read_features(obs)] if self.read else []) + ([more_features(obs)] if self.more else []), 1)
         h = F.gelu(self.inp(x))
         for _ in range(self.repeat):
             for blk in self.blocks:
@@ -338,7 +353,9 @@ def losses(model, d, dev, aux=False):
 @torch.no_grad()
 def evaluate(model, val, dev, chunk=8192):
     model.eval()
-    s = {"belief_nll": 0.0, "belief_acc": 0.0, "n_hidden": 0, "policy_xent": 0.0, "agree_e1": 0.0, "n_free": 0}
+    aux = getattr(model, "aux_head", None) is not None and "value" in val
+    s = {"belief_nll": 0.0, "belief_acc": 0.0, "n_hidden": 0, "policy_xent": 0.0, "agree_e1": 0.0, "n_free": 0,
+         "value_rmse": 0.0, "trick_acc": 0.0}
     m = val["obs"].shape[0]
     for i in range(0, m, chunk):
         d = {k: v[i:i + chunk] for k, v in val.items()}
@@ -350,9 +367,17 @@ def evaluate(model, val, dev, chunk=8192):
         s["policy_xent"] += r["pl"][free].sum().item()
         s["agree_e1"] += r["agree"][free].sum().item()
         s["n_free"] += free.sum().item()
+        if aux:
+            z = model(d["obs"].to(dev).float(), d["legal"].to(dev), with_aux=True)[2]
+            s["value_rmse"] += ((z[:, 124] - d["value"].to(dev).float()) ** 2).sum().item()
+            s["trick_acc"] += (z[:, 120:124].argmax(1) == d["win"].to(dev).long()).sum().item()
     model.train()
-    return {"belief_nll": s["belief_nll"] / s["n_hidden"], "belief_acc": s["belief_acc"] / s["n_hidden"],
-            "policy_xent": s["policy_xent"] / s["n_free"], "agree_e1": s["agree_e1"] / s["n_free"]}
+    out = {"belief_nll": s["belief_nll"] / s["n_hidden"], "belief_acc": s["belief_acc"] / s["n_hidden"],
+           "policy_xent": s["policy_xent"] / s["n_free"], "agree_e1": s["agree_e1"] / s["n_free"]}
+    if aux:
+        out["value_rmse"] = 35 / 3 * (s["value_rmse"] / m) ** 0.5     # in hand points
+        out["trick_acc"] = s["trick_acc"] / m
+    return out
 
 
 def load_split(args):
@@ -374,6 +399,7 @@ def tag_of(args):
     t += f" {args.block}" if args.block != "res" else ""
     t += f" rep{args.repeat}" if args.repeat > 1 else ""
     t += " read" if args.read else ""
+    t += " more" if args.more else ""
     t += " aug" if args.augment else ""
     t += f" aux{args.aux:g}" if args.aux else ""
     t += f" bw{args.belief_weight:g}" if args.belief_weight != 1.0 else ""
@@ -398,7 +424,7 @@ def fit(args, tr=None, val=None):
         model = E1Heads(load_checkpoint(args.base, dev)).to(dev)
         print(json.dumps({"model": "e1", **evaluate(model, val, dev)}), flush=True)
         return
-    model = (MLPNet(args.width, args.blocks, args.block, args.repeat, args.read, args.aux > 0) if args.model == "mlp"
+    model = (MLPNet(args.width, args.blocks, args.block, args.repeat, args.read, args.aux > 0, args.more) if args.model == "mlp"
              else CardTransformer(args.d, args.layers, args.heads, args.ff)).to(dev)
     n_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("aux_head"))
     tag = tag_of(args)
@@ -503,6 +529,7 @@ def main():
     f.add_argument("--block", choices=["res", "glu"], default="res")
     f.add_argument("--repeat", type=int, default=1, help="apply the blocks this many times (weight-tied depth)")
     f.add_argument("--read", action="store_true", help="append the read features of the other players")
+    f.add_argument("--more", action="store_true", help="append the E-A2 features (certain deductions, trick, score, signals)")
     f.add_argument("--augment", action="store_true", help="random permutation of the three side suits")
     f.add_argument("--aux", type=float, default=0.0, help="weight of the extra training-only targets")
     f.add_argument("--belief-weight", type=float, default=1.0)

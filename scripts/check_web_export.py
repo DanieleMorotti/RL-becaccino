@@ -3,7 +3,9 @@ same briscola and the same cards as the Python network, on full hands.
 
     python scripts/export_web.py runs/v2/latest.pt
     python scripts/check_web_export.py runs/v2/latest.pt 200
+    python scripts/check_web_export.py runs/<run>/latest.pt 200 runs/<run>/web.bin   # another export
 """
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +20,9 @@ from becaccino.venv import VecEnv  # noqa: E402
 
 
 @torch.no_grad()
-def main(ckpt: str, n: int = 200):
+def main(ckpt: str, n: int = 200, web_bin: str | None = None):
+    if web_bin:
+        os.environ["RL_WEB_BIN"] = str(Path(web_bin).resolve())  # read by bridge/bot_server.ts
     actor = load_checkpoint(ckpt, "cpu")
     py, web = NNAgent(actor), TSBotAgent(workers=4, bot="rl")
     env = VecEnv(n, seed=7)
@@ -49,4 +53,4 @@ def main(ckpt: str, n: int = 200):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 200)
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 200, sys.argv[3] if len(sys.argv) > 3 else None)

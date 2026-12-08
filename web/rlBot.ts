@@ -13,6 +13,89 @@ const CARD_F = 26;
 const GLOBAL_F = 51;
 const OBS_DIM = 40 * CARD_F + GLOBAL_F;
 const TOTAL_UNITS = 35;
+const G0 = 40 * CARD_F;
+const READ_DIM = 7 * 12 + 2 * 3 * 40;
+
+/**
+ * Read features of the other players, worked out from the observation; identical to
+ * `read_features` in rl/becaccino/features.py (checked by rl/scripts/check_web_export.py).
+ * Layout: 6 counts x 3 players x 4 suits (played, led, led high, discarded, points thrown on the
+ * partner's trick, points given to the opponents), ceiling rank x 3 x 4, then per player and card
+ * "excluded by a void" and "above the ceiling".
+ */
+export function readFeatures(obs: Float32Array): Float32Array {
+  // the play so far: card and player (relative to the actor) at every step
+  const card = new Int32Array(40).fill(-1);
+  const rel = new Int32Array(40);
+  for (let c = 0; c < 40; c += 1) {
+    const base = c * CARD_F;
+    let r = -1;
+    for (let k = 0; k < 4; k += 1) if (obs[base + 3 + k] > 0.5) r = k;
+    if (r < 0) continue;
+    let trick = 0;
+    let pos = 0;
+    for (let i = 0; i < 10; i += 1) if (obs[base + 8 + i] > 0.5) trick = i;
+    for (let i = 0; i < 4; i += 1) if (obs[base + 18 + i] > 0.5) pos = i;
+    card[trick * 4 + pos] = c;
+    rel[trick * 4 + pos] = r;
+  }
+
+  const counts = new Float32Array(6 * 12); // [feature][player 1..3][suit]
+  const ceil = new Float32Array(12).fill(9);
+  for (let trick = 0; trick < 10; trick += 1) {
+    const lead = card[trick * 4];
+    if (lead < 0) break;
+    const leadSuit = Math.floor(lead / 10);
+    let bestStrength = -1;
+    let bestPos = 0;
+    for (let p = 0; p < 4; p += 1) {
+      const step = trick * 4 + p;
+      const c = card[step];
+      if (c < 0) break;
+      const suit = Math.floor(c / 10);
+      const rank = c % 10;
+      const strength = suit === 0 ? 20 + rank : suit === leadSuit ? 10 + rank : 0;
+      const r = rel[step];
+      if (r > 0) {
+        const at = (f: number) => f * 12 + (r - 1) * 4 + suit;
+        const later = p >= 1;
+        const beat = strength > (later ? bestStrength : -1);
+        const bestCard = card[trick * 4 + bestPos];
+        const partnerWins = later && (((rel[trick * 4 + bestPos] - r) % 2) + 2) % 2 === 0;
+        const opponentsWin = later && !partnerWins;
+        const followed = suit === leadSuit;
+        counts[at(0)] += 1;
+        if (p === 0) counts[at(1)] += 1;
+        if (p === 0 && rank >= 7) counts[at(2)] += 1;
+        if (!followed && suit !== 0) counts[at(3)] += 1;
+        if (partnerWins && !beat) counts[at(4)] += RANK_UNITS[rank];
+        if (opponentsWin && !beat) counts[at(5)] += RANK_UNITS[rank];
+        if (later && followed && !beat && opponentsWin && Math.floor(bestCard / 10) === leadSuit) {
+          ceil[(r - 1) * 4 + suit] = Math.min(ceil[(r - 1) * 4 + suit], bestCard % 10);
+        }
+      }
+      if (strength > bestStrength) {
+        bestStrength = strength;
+        bestPos = p;
+      }
+    }
+  }
+
+  const out = new Float32Array(READ_DIM);
+  for (let f = 0; f < 6; f += 1) {
+    for (let i = 0; i < 12; i += 1) out[f * 12 + i] = counts[f * 12 + i] / (f < 4 ? 10 : 9);
+  }
+  for (let i = 0; i < 12; i += 1) out[72 + i] = ceil[i] / 9;
+  for (let k = 0; k < 3; k += 1) {
+    for (let c = 0; c < 40; c += 1) {
+      if (obs[c * CARD_F + 2] <= 0.5) continue; // only hidden cards
+      const suit = Math.floor(c / 10);
+      if (obs[G0 + 22 + k * 4 + suit] > 0.5) out[84 + k * 40 + c] = 1;
+      if (c % 10 > ceil[k * 4 + suit]) out[204 + k * 40 + c] = 1;
+    }
+  }
+  return out;
+}
 
 interface TensorInfo {
   name: string;
@@ -50,6 +133,7 @@ export class RlModel {
   private tensors = new Map<string, Float32Array>();
   private blocks: number;
   private width: number;
+  private read: boolean; // the network also takes the read features
 
   constructor(buffer: ArrayBuffer) {
     const view = new DataView(buffer);
@@ -61,6 +145,7 @@ export class RlModel {
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, headerLength)));
     this.blocks = header.blocks;
     this.width = header.width;
+    this.read = Boolean(header.read);
     const dataStart = 8 + headerLength;
     for (const info of header.tensors as TensorInfo[]) {
       const values = new Float32Array(info.length);
@@ -132,7 +217,13 @@ export class RlModel {
   }
 
   private trunk(obs: Float32Array) {
-    let x = gelu(this.sparseLinear("trunk.inp", obs));
+    let input = obs;
+    if (this.read) {
+      input = new Float32Array(OBS_DIM + READ_DIM);
+      input.set(obs);
+      input.set(readFeatures(obs), OBS_DIM);
+    }
+    let x = gelu(this.sparseLinear("trunk.inp", input));
     for (let b = 0; b < this.blocks; b += 1) {
       const prefix = `trunk.blocks.${b}`;
       const hidden = gelu(this.linear(`${prefix}.fc1`, this.layerNorm(`${prefix}.norm`, x)));

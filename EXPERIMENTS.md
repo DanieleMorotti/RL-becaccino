@@ -300,3 +300,39 @@ Training time for 360k × 10: MLP 512 × 3 1 minute, transformer d 192 27 minute
 The forward time with read features includes computing them from the observation in Python; inside the simulator they would cost about as much as the existing features. Agreement with E1 drops with swapped suits because E1 never saw them and its choices depend on the suits' labels where the suits are equivalent; it is not a measure of play there.
 
 **Conclusion:** at 4 epochs the comparison mostly measured learning speed: three times the epochs gives the reference as much as doubling its width did. With enough training, more depth or width alone adds little to reading the hidden hands, and 1024 × 3 begins to overfit 1.44M positions; gated blocks, repeated blocks and the extra targets give nothing, while the hidden-card target does help the choice of card. What helps is information and data: the read features and the swapped side suits each lower the error by 0.007 on top of the longer training, and on the wide network together they reach 0.927: better than E1's own head (0.940), about halfway from the plain MLP (0.953) to the transformer (0.904), at about a twentieth of the transformer's compute. Next: a PPO run with read features computed in the simulator and side-suit swapping, on a wider network.
+
+### E-A2 — More input features, same benchmark (`becaccino/arch_test.py --more`) — the read features carry the gain, the rest adds little
+
+**Question:** do further hand-made inputs help beyond E-A1's read features? All new groups at once against the best inputs so far, same size.
+
+- **New features** (`--more`, 353 inputs), all from what the player has seen: certain deductions from the voids (per hidden card, how many other players can hold it and the certain holder; per player, cards it could hold minus cards in hand; can cut; trumps it could hold), the current trick (per card in hand, takes the trick now; my team surely takes it, i.e. no opponent still to play can beat the team's best card; partner still to play), score (each team's thirds modulo 3, points still out in total and per suit, unseen and in hand), more signals (highest and lowest rank played per player and suit, first suit discarded, beating the partner's winning card). Checked against the simulator: the certain facts are never wrong (about 3,500 cases).
+- **Setup:** MLP 512 × 3, side suits swapped, 12 epochs, plus the extra targets at weight 0.2 to measure the score prediction (error of the points still to come for the player's team, in hand points) and who takes the current trick.
+
+| Inputs | Parameters | Hidden cards: error | Hidden cards: right | Agrees with E1 | Points to come: error | Trick winner: right |
+|---|---|---|---|---|---|---|
+| observation | 2.2M | 0.946 | 48.9% | 86.3% | 1.355 | 79.8% |
+| + read features (E-A1) | 2.4M | 0.938 | 49.6% | 86.3% | 1.348 | 80.1% |
+| + read features + new features | 2.6M | 0.936 | 49.7% | 86.2% | 1.344 | 80.3% |
+
+**Conclusion:** the read features and the swapped side suits add up (0.938 at 2.2M parameters, about E1's own head). The new groups add a quarter of that on the hidden cards and almost nothing on the score and the trick: the network already works out the certain deductions and the trick and score facts from the observation, while what it does not infer well is the behaviour of the other players over the hand, which is what the read features summarise. Every input must also be computed in the browser's copy of the observation, so only the read features go into the next training.
+
+### E2 — Read features in self-play training (`runs/v3_read`) — reads the hidden hands better, small gain in play (+0.04)
+
+**Question:** does E1's training with the read features (E-A1, E-A2) give a stronger network? From scratch, same size and settings as E1; only the inputs change, plus the side suits swapped at random in the critic's minibatches (same value, so it cannot hurt; not on the hidden-card head, where it would cost a second pass, and PPO's ~390M fresh positions leave little for it to add).
+
+- **Code:** `becaccino/features.py` (read features and side-suit swapping, shared with the benchmark); `Actor(read=True)` computes the features from the plain observation inside the network, so simulator, search, server and evaluation are unchanged and older checkpoints load as before; browser copy `readFeatures` in `web/rlBot.ts` (identical to Python on 4,000 positions × 324 features; export check of a read network: 4,421 decisions, 0 differ).
+- **Cost:** the features are rebuilt from the observation at every call: training about a third slower per iteration; network alone in the browser unchanged (2.0 ms per move); search at the UI's default 0.46 → 0.72 s per move on 2 CPU threads. Keeping the counts up to date in the simulator would remove most of it.
+- **Command:** `python -m becaccino.train --run v3_read --iters 1200 --read --swap-critic --eval-vs runs/v2/ckpt_01200.pt`, then `python -m becaccino.evaluate --x runs/v3_read/ckpt_01200.pt --y runs/v2/ckpt_01200.pt --deals 8000 --seed 4242` (and seeds 4243-4245).
+
+| Iteration | Hidden cards, E1 | Hidden cards, E2 | vs heuristic, E1 | vs heuristic, E2 | E2 vs final E1 |
+|---|---|---|---|---|---|
+| 200 | 0.908 | 0.890 | +1.75 | +1.79 | −0.45 |
+| 600 | 0.889 | 0.877 | +1.92 | +1.95 | −0.16 |
+| 1000 | 0.875 | 0.866 | +2.03 | +2.06 | +0.01 |
+| 1200 | 0.876 | **0.865** | +2.00 (8000 deals) | +2.05 (8000 deals) | **+0.04 ± 0.015** (32,000 deals) |
+
+(Hidden cards: the training loss on the positions played, lower is better. Per-iteration scores over 4,000 deals, ± 0.04-0.06.)
+
+- **With the search** (S1 settings, k 128, pool 2048), search on E2 against search on E1, head to head: +0.05 ± 0.10 over 1,000 deals (default seed, the deals of S1) and +0.08 ± 0.16 over 400 more (`--seed 99`), together **+0.06 ± 0.09** over 1,400 deals. `python -m becaccino.evaluate --x runs/v3_read/ckpt_01200.pt:search:k=128,pool=2048 --y runs/v2/ckpt_01200.pt:search:k=128,pool=2048 --deals 1000 --chunk 50`.
+
+**Conclusion:** the read features make the network read the other players better from the first iterations to the end (0.865 against 0.876), and the network is slightly stronger: +0.04 points per hand against E1 over 32,000 duplicate deals, about 2.5 standard errors, and +2.05 against the heuristic where E1 makes +2.00. With the search the difference stays of the same size (+0.06 ± 0.09): no large gain, and a gain of this size cannot be confirmed with the search at a reasonable cost (about ±0.05 would take 4,000 deals, some 12 hours at the measured speed). Better reading of the hidden hands turns into points only a little: the network's play, not its inference, is now the main limit. E2 replaces E1 as the reference network; the search's extra cost (0.46 → 0.72 s per move) should go with incremental features before it becomes the UI's default.
