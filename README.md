@@ -25,8 +25,13 @@ lost (a hand is worth 11), with a 95% interval.
 | Network vs itself at iteration 500 | +0.22 ± 0.03 | 55% | 8000 |
 | Network vs itself at iteration 1000 | +0.05 ± 0.03 | 51% | 8000 |
 
-"Network" is `runs/v2/ckpt_01200.pt` playing its most likely move, with no search. Match win
+"Network" is E1 (`runs/v2/ckpt_01200.pt`) playing its most likely move, with no search. Match win
 rates are bootstrapped from the hands played.
+
+The default network is now **E4** (`runs/v4_long/ckpt_03200.pt`): the same recipe and size as E1,
+trained on about three times as many hands. Head to head it beats E1 by **+0.15 ± 0.015** points
+per hand (32,000 duplicate deals) and the heuristic by +2.07 (E1 +2.01 on the same deals); it is
+just as fast. The table above has not been re-measured with it.
 
 Two things to read from this:
 - The network alone beats the app's bot clearly, and it answers instantly (one forward pass of
@@ -68,8 +73,8 @@ cards played this hand). The weights for the browser (`web/becaccino-rl.bin`, 4.
 versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
-python scripts/export_web.py runs/v2/latest.pt
-python scripts/check_web_export.py runs/v2/latest.pt 300   # browser code vs Python, card by card
+python scripts/export_web.py runs/v4_long/ckpt_03200.pt
+python scripts/check_web_export.py runs/v4_long/ckpt_03200.pt 300   # browser code vs Python, card by card
 ```
 
 The bots never say a call word and do not read yours.
@@ -89,37 +94,38 @@ npm install   # web UI, and the bridge to the app's TypeScript bot and engine
 
 The commands below assume the environment is active.
 
-Trained weights are not versioned. To play, put the network in `runs/v2/` (`ckpt_01200.pt`, also as
-`latest.pt`, the UI's default) and the browser export in `web/becaccino-rl.bin` (or rebuild it with
-`scripts/export_web.py`).
+Trained weights are not versioned. To play, put the network at `runs/v4_long/ckpt_03200.pt` (the
+UI's default; `RL_CKPT` picks another checkpoint) and its browser export in `web/becaccino-rl.bin`
+(or rebuild it with `scripts/export_web.py`).
 
 ## Use
 
 ```bash
 # play in the terminal: you are South, partner and opponents are the bot
-python -m becaccino.play --ckpt runs/v2/latest.pt            # raw network
-python -m becaccino.play --ckpt runs/v2/latest.pt --search   # with search, slower
-python -m becaccino.play --ckpt runs/v2/latest.pt --hint     # shows the bot's move for your seat
+python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt            # raw network
+python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --search   # with search, slower
+python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --hint     # shows the bot's move for your seat
 
 # train (resumable)
 python -m becaccino.train --run v3 --iters 1200
-python -m becaccino.train --run v3b --iters 2000 --resume runs/v2/latest.pt --lr 1e-4 --ent 0.005
+python -m becaccino.train --run v3 --resume runs/v3/latest.pt --iters 1200   # continue exactly
+python -m becaccino.train --run calls --iters 1200 --calls   # with call words (busso, volo, striscio)
 
 # evaluate any two agents head to head
-python -m becaccino.evaluate --x runs/v2/latest.pt --y heuristic --deals 8000
-python -m becaccino.evaluate --x runs/v2/latest.pt --y ts:500 --deals 300 --chunk 60
-python -m becaccino.evaluate --x runs/v2/latest.pt:search:k=128,pool=2048 --y runs/v2/latest.pt --deals 200 --chunk 50
-python -m becaccino.evaluate --x runs/v2/latest.pt+heuristic --y heuristic --deals 8000   # mixed team
+python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt --y heuristic --deals 8000
+python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt --y ts:500 --deals 300 --chunk 60
+python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt:search:k=128,pool=2048 --y runs/v4_long/ckpt_03200.pt --deals 200 --chunk 50
+python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt+heuristic --y heuristic --deals 8000   # mixed team
 
 # per-card values with all hands visible, for a cheaper search (experiment B3)
-python -m becaccino.oracle_q --base runs/v2/latest.pt --run b3_oracle_q --iters 120
+python -m becaccino.oracle_q --base runs/v4_long/ckpt_03200.pt --run b3_oracle_q --iters 120
 
 # learning from the search's choices (experiment B4)
-python -m becaccino.distill generate --base runs/v2/latest.pt --out runs/b4_data --hands 512 --seed 1
-python -m becaccino.distill train --base runs/v2/latest.pt --data runs/b4_data --target soft --tau 1
+python -m becaccino.distill generate --base runs/v4_long/ckpt_03200.pt --out runs/b4_data --hands 512 --seed 1
+python -m becaccino.distill train --base runs/v4_long/ckpt_03200.pt --data runs/b4_data --target soft --tau 1
 
 # MLP vs transformer on the same supervised data (experiment E-T1)
-python -m becaccino.arch_test gen --base runs/v2/latest.pt --out runs/et1/data.pt --hands 10000
+python -m becaccino.arch_test gen --base runs/v4_long/ckpt_03200.pt --out runs/et1/data.pt --hands 10000
 python -m becaccino.arch_test fit --data runs/et1/data.pt --model tf --d 192 --layers 5
 
 # check the Python simulator against the TypeScript engine

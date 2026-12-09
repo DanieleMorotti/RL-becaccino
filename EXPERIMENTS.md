@@ -335,4 +335,24 @@ The forward time with read features includes computing them from the observation
 
 - **With the search** (S1 settings, k 128, pool 2048), search on E2 against search on E1, head to head: +0.05 ± 0.10 over 1,000 deals (default seed, the deals of S1) and +0.08 ± 0.16 over 400 more (`--seed 99`), together **+0.06 ± 0.09** over 1,400 deals. `python -m becaccino.evaluate --x runs/v3_read/ckpt_01200.pt:search:k=128,pool=2048 --y runs/v2/ckpt_01200.pt:search:k=128,pool=2048 --deals 1000 --chunk 50`.
 
-**Conclusion:** the read features make the network read the other players better from the first iterations to the end (0.865 against 0.876), and the network is slightly stronger: +0.04 points per hand against E1 over 32,000 duplicate deals, about 2.5 standard errors, and +2.05 against the heuristic where E1 makes +2.00. With the search the difference stays of the same size (+0.06 ± 0.09): no large gain, and a gain of this size cannot be confirmed with the search at a reasonable cost (about ±0.05 would take 4,000 deals, some 12 hours at the measured speed). Better reading of the hidden hands turns into points only a little: the network's play, not its inference, is now the main limit. E2 replaces E1 as the reference network; the search's extra cost (0.46 → 0.72 s per move) should go with incremental features before it becomes the UI's default.
+**Conclusion:** the read features make the network read the other players better from the first iterations to the end (0.865 against 0.876), and the network is slightly stronger: +0.04 points per hand against E1 over 32,000 duplicate deals, about 2.5 standard errors, and +2.05 against the heuristic where E1 makes +2.00. With the search the difference stays of the same size (+0.06 ± 0.09): no large gain, and a gain of this size cannot be confirmed with the search at a reasonable cost (about ±0.05 would take 4,000 deals, some 12 hours at the measured speed). Better reading of the hidden hands turns into points only a little: the network's play, not its inference, is now the main limit. Not adopted: the gain is too small for a network a third slower to train and a slower search; E1 stays the reference.
+
+### E4 — E1's recipe with three times the hands (`runs/v4_long`) — +0.15 against E1, new default network
+
+**Question:** is E1 limited by how long it trained? E3 had ruled out the learning-rate floor at the same number of hands, but more hands were never tried, and E1 and E2 were both still gaining when their learning rate reached its floor. Same size, inputs and settings as E1, from scratch; only the length changes, 3,600 iterations instead of 1,200, so the learning rate and the exploration bonus decay three times more slowly. From scratch rather than resumed: resuming E1 with a longer schedule would push the learning rate back up halfway, and a new schedule on E1's weights would mix two effects.
+
+- **Command:** `python -m becaccino.train --run v4_long --iters 3600 --eval-vs runs/v2/ckpt_01200.pt --save-every 200`, then `python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt --y runs/v2/ckpt_01200.pt --deals 8000 --seed 4242` (and seeds 4243-4245).
+- Stopped after iteration 3200 of 3600, learning rate at 3% of its maximum: the curve had been flat since about iteration 2600, and the remaining 400 iterations were not expected to add a measurable gain. About 8 hours, the same cost per iteration as E1.
+
+| Iteration | vs heuristic | vs final E1 (training deals) |
+|---|---|---|
+| 200 | +1.77 | −0.42 |
+| 600 | +1.88 | −0.25 |
+| 1200 | +1.96 | −0.09 |
+| 1800 | +2.02 | +0.00 |
+| 2600 | +2.08 | +0.08 |
+| 3200 | +2.07 (8000 deals; E1 +2.01 on the same) | +0.08 on the training deals, **+0.15 ± 0.015** over 32,000 deals |
+
+(Per-iteration scores over the same 4,000 deals at every evaluation, ± 0.04-0.06. That fixed set keeps checkpoints comparable but understates this pair: on it iteration 3200 scores +0.08, on four other sets of 4,000 deals +0.15 to +0.18. Final numbers come only from the four 8,000-deal sets.)
+
+**Conclusion:** E1 was limited by training length. With three times the hands the same network is +0.15 points per hand stronger head to head (each of the four 8,000-deal sets between +0.14 and +0.16), the largest gain of the network alone so far, at no cost in play. With the same number of hands as E1 it was still behind (−0.09 at iteration 1200, learning rate still high), so the gain comes from the longer schedule as a whole, not from more hands at the end. E4 replaces E1 as the default network in the UI and the terminal (browser export checked: 9,059 decisions, 0 differ).

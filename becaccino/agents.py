@@ -3,6 +3,8 @@
 Interface:
     choose_trump(env)            -> LongTensor [N]   real suit index, for env.cur (the chooser)
     act(env, obs, legal, mask)   -> LongTensor [N]   canonical card id for env.cur
+    call(env, obs, card, mask)   -> LongTensor [N]   optional: call made with `card` when leading
+                                                     (agents without it never call, see `agent_calls`)
 `mask` marks the envs in which this agent is the one to move (others may hold garbage).
 None of the agents below looks at hidden hands.
 """
@@ -24,6 +26,13 @@ def trump_candidates(env: VecEnv):
     actor_obs = obs.clone()
     actor_obs[..., PHASE_FLAG_IDX] = 1.0
     return actor_obs, obs, torch.stack(extra, 1)
+
+
+def agent_calls(agent, env: VecEnv, obs, card, mask=None) -> torch.Tensor:
+    """The call each env's player makes with `card` (0 = none; only on the lead)."""
+    if env.t % 4 != 0 or not hasattr(agent, "call"):
+        return torch.zeros_like(card)
+    return agent.call(env, obs, card, mask)
 
 
 class RandomAgent:
@@ -114,6 +123,11 @@ class PairAgent:
         is_first, m1, m2 = self._split(env, mask)
         return torch.where(is_first, self.first.act(env, obs, legal, m1), self.second.act(env, obs, legal, m2))
 
+    def call(self, env, obs, card, mask=None):
+        is_first, m1, m2 = self._split(env, mask)
+        return torch.where(is_first, agent_calls(self.first, env, obs, card, m1),
+                           agent_calls(self.second, env, obs, card, m2))
+
 
 class NNAgent:
     def __init__(self, actor, greedy: bool = True, name: str = "nn"):
@@ -132,6 +146,15 @@ class NNAgent:
     @torch.no_grad()
     def act(self, env, obs, legal, mask=None):
         logits = self.actor(obs, legal)
+        if self.greedy:
+            return logits.argmax(1)
+        return torch.multinomial(logits.softmax(-1), 1, generator=env.gen).squeeze(1)
+
+    @torch.no_grad()
+    def call(self, env, obs, card, mask=None):
+        if not self.actor.calls:
+            return torch.zeros_like(card)
+        logits = self.actor.call_logits(self.actor.hidden(obs), card, env.call_mask(card))
         if self.greedy:
             return logits.argmax(1)
         return torch.multinomial(logits.softmax(-1), 1, generator=env.gen).squeeze(1)

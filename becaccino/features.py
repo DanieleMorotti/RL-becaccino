@@ -12,7 +12,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .venv import CARD_F, RANK_UNITS
+from .venv import ACTOR_DIM, CARD_F, RANK_UNITS
 
 G0 = 40 * CARD_F                      # start of the game-level features
 READ_DIM = 7 * 12 + 2 * 3 * 40
@@ -112,11 +112,18 @@ def swap_obs(obs, src, inv):
     """The actor observation of the same position with the side suits relabelled."""
     b = obs.shape[0]
     cards = obs[:, :G0].view(b, 40, CARD_F).gather(1, src[..., None].expand(b, 40, CARD_F)).reshape(b, G0)
-    g = obs[:, G0:].clone()
+    g = obs[:, G0:ACTOR_DIM].clone()
     for start, n, reps in SUIT_SLICES:
         blk = obs[:, start:start + n * reps].view(b, reps, n)
         g[:, start - G0:start - G0 + n * reps] = blk.gather(2, inv[:, None].expand(b, reps, n)).reshape(b, n * reps)
-    return torch.cat([cards, g], 1)
+    if obs.shape[1] == ACTOR_DIM:
+        return torch.cat([cards, g], 1)
+    # calls block (venv.call_block): per card [40, 3], per seat x suit [4, 4, 3], current trick [3]
+    c = obs[:, ACTOR_DIM:]
+    per_card = swap_cards(c[:, :120].view(b, 40, 3), src).reshape(b, 120)
+    seat = c[:, 120:168].view(b, 4, 4, 3)
+    seat = seat.gather(2, inv[:, None, :, None].expand(b, 4, 4, 3)).reshape(b, 48)
+    return torch.cat([cards, g, per_card, seat, c[:, 168:]], 1)
 
 
 def swap_cards(x, src):

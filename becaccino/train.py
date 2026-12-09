@@ -27,7 +27,7 @@ from .arena import play_duplicate
 from .device import pick_device
 from .features import random_side_suits, swap_cards, swap_obs
 from .nets import Actor, Critic, load_checkpoint, save_checkpoint
-from .venv import ACTOR_DIM, CRITIC_EXTRA, VecEnv
+from .venv import CRITIC_EXTRA, N_CALLS, OBS_DIM, VecEnv
 
 
 def parse_args():
@@ -46,6 +46,10 @@ def parse_args():
     p.add_argument("--ent-final", type=float, default=0.003)
     p.add_argument("--aux", type=float, default=0.3, help="weight of the hidden-hand prediction loss")
     p.add_argument("--read", action="store_true", help="the actor also gets the read features (features.py)")
+    p.add_argument("--calls", action="store_true",
+                   help="the leader may add a call (busso, volo, striscio); the actor learns when to call")
+    p.add_argument("--bluff", action="store_true",
+                   help="with --calls: volo and striscio are allowed even when false (default: truthful)")
     p.add_argument("--swap-critic", action="store_true",
                    help="relabel the three side suits at random in the critic's minibatches (its targets do not change)")
     p.add_argument("--width", type=int, default=512)
@@ -118,10 +122,13 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0
     env.choose_trump(t_action)
 
     # ---- card play
-    obs_b = torch.empty(40, n, ACTOR_DIM, device=dev)
+    obs_b = torch.empty(40, n, OBS_DIM, device=dev)
     extra_b = torch.empty(40, n, CRITIC_EXTRA, device=dev)
     legal_b = torch.empty(40, n, 40, device=dev, dtype=torch.bool)
     act_b = torch.empty(40, n, device=dev, dtype=torch.long)
+    call_b = torch.zeros(40, n, device=dev, dtype=torch.long)
+    cmask_b = torch.zeros(40, n, N_CALLS, device=dev, dtype=torch.bool)
+    cmask_b[..., 0] = True
     logp_b = torch.empty(40, n, device=dev)
     v0_b = torch.empty(41, n, device=dev)  # critic value in the team-0 frame
     sign_b = torch.empty(40, n, device=dev)
@@ -131,9 +138,16 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0
     cf_pick = torch.rand(40, n, generator=env.gen, device=dev) < cf / 40.0 if cf > 0 else None
     for t in range(40):
         obs, extra, legal = env.observe()
-        logits = actor(obs, legal)
+        h = actor.hidden(obs)
+        logits = actor.card_logits(h, legal)
         logp_all = logits.log_softmax(-1)
         action = torch.multinomial(logp_all.exp(), 1, generator=env.gen).squeeze(1)
+        call_logp = torch.zeros(n, device=dev)
+        if actor.calls and t % 4 == 0:
+            cmask_b[t] = env.call_mask(action)
+            c_logp_all = actor.call_logits(h, action, cmask_b[t]).log_softmax(-1)
+            call_b[t] = torch.multinomial(c_logp_all.exp(), 1, generator=env.gen).squeeze(1)
+            call_logp = c_logp_all.gather(1, call_b[t][:, None]).squeeze(1)
         if cf_pick is not None:
             rows = (cf_pick[t] & (legal.sum(1) > 1)).nonzero().flatten()
             if rows.numel():
@@ -142,10 +156,10 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0
                 cf_p0.append(logp_all[rows].exp())
         sign = 1.0 - 2.0 * (env.cur % 2).float()
         obs_b[t], extra_b[t], legal_b[t], act_b[t] = obs, extra, legal, action
-        logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1)
+        logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1) + call_logp
         v0_b[t] = sign * critic(obs, extra)
         sign_b[t] = sign
-        rew_b[t] = env.step(action).float() / 33.0
+        rew_b[t] = env.step(action, call_b[t]).float() / 33.0
     pts = env.points().float()
     units = env.units.float()
     # make the total return exactly (points0 - points1) / 11
@@ -165,12 +179,17 @@ def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0
     flat = lambda x: x.reshape(40 * n, *x.shape[2:])  # noqa: E731
     batch = {
         "obs": flat(obs_b), "extra": flat(extra_b), "legal": flat(legal_b), "action": flat(act_b),
+        "call": flat(call_b), "cmask": flat(cmask_b),
         "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(sign_b * v0_b[:40]),
         "t_obs": cand_actor, "t_action": t_action, "t_logp": t_logp, "t_adv": t_adv,
     }
     if cf_idx:
         batch["cf_idx"], batch["cf_q"], batch["cf_p0"] = torch.cat(cf_idx), torch.cat(cf_q), torch.cat(cf_p0)
     stats = {"points0": pts[:, 0].mean().item(), "chooser_points": (pts[:, 0] * (chooser_sign > 0) + pts[:, 1] * (chooser_sign < 0)).mean().item()}
+    if actor.calls:  # share of leads with each call
+        leads = call_b[0::4]
+        for c, name in enumerate(("busso", "volo", "striscio"), start=1):
+            stats[f"call_{name}"] = (leads == c).float().mean().item()
     return batch, stats
 
 
@@ -197,7 +216,7 @@ def collect_vs(env: VecEnv, actor: Actor, critic: Critic, lam: float, opponent: 
     baseline = (t_probs * cand_v).sum(-1)              # chooser's frame
     env.choose_trump(t_action)
 
-    obs_b = torch.empty(40, n, ACTOR_DIM, device=dev)
+    obs_b = torch.empty(40, n, OBS_DIM, device=dev)
     extra_b = torch.empty(40, n, CRITIC_EXTRA, device=dev)
     legal_b = torch.empty(40, n, 40, device=dev, dtype=torch.bool)
     act_b = torch.empty(40, n, device=dev, dtype=torch.long)
@@ -242,6 +261,7 @@ def collect_vs(env: VecEnv, actor: Actor, critic: Critic, lam: float, opponent: 
     ret = adv + v_b
     batch = {
         "obs": flat(obs_b), "extra": flat(extra_b), "legal": flat(legal_b), "action": flat(act_b),
+        "call": flat(torch.zeros_like(act_b)), "cmask": flat(torch.zeros(40, n, N_CALLS, device=dev, dtype=torch.bool)) | (torch.arange(N_CALLS, device=dev) == 0),
         "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(v_b),
         "t_obs": cand_actor[l_choose], "t_action": t_action[l_choose], "t_logp": t_logp[l_choose],
         "t_adv": t_adv[l_choose],
@@ -254,7 +274,7 @@ def collect_vs(env: VecEnv, actor: Actor, critic: Critic, lam: float, opponent: 
 def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
     n_samples = batch["obs"].shape[0]
     dev = batch["obs"].device
-    multi = batch["legal"].sum(1) > 1
+    multi = (batch["legal"].sum(1) > 1) | (batch["cmask"].sum(1) > 1)
     multi_idx = multi.nonzero().squeeze(1)
     adv = batch["adv"]
     adv = (adv - adv[multi].mean()) / (adv[multi].std() + 1e-8)
@@ -282,7 +302,7 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
             cf_sel = cf_perm[i * cf_chunk:(i + 1) * cf_chunk]
             if cf_sel.numel():  # the look-ahead positions go through the network in the same pass
                 idx = torch.cat([idx, batch["cf_idx"][cf_sel]])
-            logits, belief = actor.policy_and_belief(batch["obs"][idx], batch["legal"][idx])
+            logits, belief, h = actor.policy_and_belief(batch["obs"][idx], batch["legal"][idx], with_hidden=True)
             cf_loss = logits.sum() * 0.0
             if cf_sel.numel():
                 # every legal card has a measured result, so the expected result of the policy
@@ -293,7 +313,7 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
                 cf_loss = -cf_now.mean()
                 # points per decision gained on these deals since the hands were played
                 logs["cf_gain"] += (cf_now.detach() - (batch["cf_p0"][cf_sel] * cf_q).sum(-1)).mean().item()
-                idx, logits, belief = idx[:n_pg], logits[:n_pg], belief[:n_pg]
+                idx, logits, belief, h = idx[:n_pg], logits[:n_pg], belief[:n_pg], h[:n_pg]
             logp_all = logits.log_softmax(-1)
             # auxiliary task: predict which other player holds each card that is still hidden
             holder = batch["extra"][idx].view(-1, 40, 3)
@@ -301,10 +321,14 @@ def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
             aux = -(belief.log_softmax(-1) * holder).sum(-1).sum(-1) / hidden.sum(-1).clamp(min=1)
             aux_loss = aux.mean()
             logp = logp_all.gather(1, batch["action"][idx][:, None]).squeeze(1)
+            entropy = -(logp_all.exp() * logp_all.clamp(min=-30)).sum(-1).mean()
+            if actor.calls:  # the call is part of the same action: joint probability card x call
+                c_logp_all = actor.call_logits(h, batch["action"][idx], batch["cmask"][idx]).log_softmax(-1)
+                logp = logp + c_logp_all.gather(1, batch["call"][idx][:, None]).squeeze(1)
+                entropy = entropy - (c_logp_all.exp() * c_logp_all.clamp(min=-30)).sum(-1).mean()
             ratio = (logp - batch["logp"][idx]).exp()
             a = adv[idx]
             pi_loss = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
-            entropy = -(logp_all.exp() * logp_all.clamp(min=-30)).sum(-1).mean()
 
             # trump head (one decision per hand)
             tidx = t_perm[i * t_chunk:(i + 1) * t_chunk]
@@ -361,8 +385,12 @@ def main():
 
     payload = torch.load(args.resume or args.init, map_location=dev, weights_only=False) if (args.resume or args.init) else None
     # a resumed run keeps the shape and inputs of its checkpoint
-    actor = (Actor(**payload["actor_cfg"]) if args.resume else Actor(args.width, args.blocks, read=args.read)).to(dev)
-    critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks).to(dev)
+    if args.resume:
+        actor, critic = Actor(**payload["actor_cfg"]), Critic(**payload["critic_cfg"])
+    else:
+        actor = Actor(args.width, args.blocks, read=args.read, calls=args.calls)
+        critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks, calls=args.calls)
+    actor, critic = actor.to(dev), critic.to(dev)
     start_iter = 0
     if payload is not None:
         actor.load_state_dict(payload["actor"], strict=False)
@@ -376,7 +404,7 @@ def main():
         opt_c.load_state_dict(payload["optim"]["critic"])
     elif args.resume:
         print("warning: checkpoint has no optimizer state, the optimizers start fresh", flush=True)
-    env = VecEnv(args.envs, device=dev, seed=args.seed)
+    env = VecEnv(args.envs, device=dev, seed=args.seed, truthful=not args.bluff)
     heuristic = HeuristicAgent()
     rival = NNAgent(load_checkpoint(args.eval_vs, dev), greedy=True) if args.eval_vs else None
     opponent = NNAgent(load_checkpoint(args.opponent, dev), greedy=True) if args.opponent else None

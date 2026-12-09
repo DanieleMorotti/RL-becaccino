@@ -32,7 +32,7 @@ import {
 } from "../lib/gameLogic";
 import { cn } from "../lib/utils";
 
-const CALL_WORDS = ["Busso", "Striscio lungo", "Striscio corto", "Volo"];
+const CALL_WORDS = ["Busso", "Volo", "Striscio"];
 
 interface LocalGameScreenProps {
   match: LocalMatchSnapshot;

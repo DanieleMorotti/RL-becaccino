@@ -1,8 +1,8 @@
 """Play Becaccino in the terminal against the trained agent.
 
-    python -m becaccino.play --ckpt runs/v2/latest.pt            # raw network (instant)
-    python -m becaccino.play --ckpt runs/v2/latest.pt --search   # network + search (stronger)
-    python -m becaccino.play --ckpt runs/v2/latest.pt --hint     # also show what the bot would play in your seat
+    python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt            # raw network (instant)
+    python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --search   # network + search (stronger)
+    python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --hint     # also show what the bot would play in your seat
 
 You sit South; your partner (North) and both opponents (East, West) are the bot.
 Play goes South -> East -> North -> West.
@@ -120,7 +120,7 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool) -> tuple[int,
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="runs/v2/latest.pt")
+    p.add_argument("--ckpt", default="runs/v4_long/ckpt_03200.pt")
     p.add_argument("--search", action="store_true", help="add decision-time search (slower, stronger)")
     p.add_argument("--worlds", type=int, default=128)
     p.add_argument("--pool", type=int, default=2048)

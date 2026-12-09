@@ -10,6 +10,7 @@ import math
 
 import torch
 
+from .agents import agent_calls
 from .venv import VecEnv
 
 
@@ -32,7 +33,10 @@ def play_duplicate(agent_x, agent_y, n_deals: int, device="cpu", seed: int | Non
         x_turn = (env.cur % 2) == x_team
         ax = agent_x.act(env, obs, legal, x_turn)
         ay = agent_y.act(env, obs, legal, ~x_turn)
-        env.step(torch.where(x_turn, ax, ay))
+        card = torch.where(x_turn, ax, ay)
+        call = torch.where(x_turn, agent_calls(agent_x, env, obs, card, x_turn),
+                           agent_calls(agent_y, env, obs, card, ~x_turn))
+        env.step(card, call)
 
     pts = env.points().float()
     x_pts = pts.gather(1, x_team[:, None]).squeeze(1)
