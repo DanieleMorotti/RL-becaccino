@@ -412,3 +412,84 @@ The forward time with read features includes computing them from the observation
 | **All** | **2000** | **+0.08 ± 0.065** |
 
 **Conclusion:** with the search on both sides, E4's advantage shrinks from +0.15 to about +0.08, not distinguishable from zero at 2000 deals (about 15 hours of CPU). The search corrects much of what separates the two networks, at least against opponents that play like the networks. Gains of the network alone reach the browser bot (no search) in full, and only partly the search bot.
+
+### C1 — Call words, truthful (`runs/c1_calls`) — level with E4 and talks; the calls are worth +0.04 per hand
+
+**Question:** the leader of a trick may add one call about the suit led: *busso* (asks the partner to win with their best card of the suit and lead it back), *volo* (that was the last card of the suit), *striscio* (still holds low cards of the suit, King to Four). With truthful calls, how much are they worth to the network, and does a network that calls beat one that cannot?
+
+- **Set-up:** E4's recipe and schedule from scratch, with the calls block in the observation (171 inputs: each led card's call, each seat's calls per suit, the current trick's call) and a call head (3 logits per card plus "none"). The call is chosen after the card on the lead; PPO trains the card and call as one action. Calls are truthful by rule: volo only with the last card of the suit, striscio only with another card of the suit below the Ace left; busso always allowed; saying nothing always allowed.
+- **Command:** `python -m becaccino.train --run c1_calls --iters 3600 --calls --eval-vs runs/v4_long/ckpt_03200.pt --eval-every 50 --save-every 200`. Stopped after iteration 3200, as E4 was, for a comparison with the same hands.
+
+| Iteration | 200 | 600 | 1200 | 2000 | 2600 | 3200 |
+|---|---|---|---|---|---|---|
+| vs heuristic | +1.76 | +1.96 | +2.03 | +2.07 | +2.08 | +2.12 (8000 deals; E4 +2.07) |
+| E4 at the same iteration, vs heuristic | +1.77 | +1.88 | +1.96 | +2.04 | +2.08 | — |
+| vs E4 at the same iteration (2 × 8000 deals) | — | +0.02 | +0.01 | +0.02 | +0.01 | +0.01 |
+| Hidden-hand error (belief) | 0.879 | 0.865 | 0.851 | 0.846 | 0.844 | 0.837 (E4 0.865) |
+| Leads with a call (sampled in training) | 62% | 63% | 61% | 64% | 61% | 67% |
+
+- **Final** (iteration 3200, 4 × 8,000 duplicate deals, seeds 4242-4245):
+
+| Match-up | Margin | Each set |
+|---|---|---|
+| vs E4 (which ignores calls) | +0.014 ± 0.008 | +0.004 to +0.025 |
+| calls on vs the same network never calling (both teams read calls) | **+0.039 ± 0.006** | +0.027 to +0.053 |
+| vs heuristic (8000 deals) | +2.12 (E4 +2.07) | — |
+
+- **How often it calls** (iteration 2000, greedy): 64% of leads (busso 32%, volo 10%, striscio 22%). A bias added to the "none" logit at play time, with no retraining, lowers it with no measurable loss against the unbiased network: +1 → 45% (+0.000), +2 → 29% (−0.006), +4 → 12% (+0.000), never → −0.012. Most calls are worth nothing; the few the network is most sure of carry the value. The bias can be a play-time setting ("few", "normal", "often").
+
+**Conclusion:** the call words do not cost the network anything: trained with the same hands it plays at E4's level and beats the heuristic by more. It reads the hidden hands clearly better (0.837 against 0.865), and by the end of training its own calls are worth +0.04 per hand against itself without them, but against E4, which cannot use the words, the gain is only +0.014: the network already infers most of what the calls say from the play. The calls matter more for human partners, who cannot infer as much, and for the search, which can use truthful calls to rule out impossible deals. The calls network becomes the candidate default once the browser bot and the search support calls.
+
+### S3 — Search with call words: C1 + search against E4 + search — a small lean to C1, within noise
+
+**Question:** with truthful calls the search can rule out deals (after a volo the caller has no card left in that suit; a striscio needs another card of that suit below the Ace), and it weighs each deal by how likely the other players' calls are under it, as it does for their cards. Does this make C1 + search clearly better than E4 + search, beyond the +0.014 between the two networks alone?
+
+- **Search changes:** deals are sampled with the volo voids; during the replay a deal where a call would break the truthful rules is dropped; the call is evidence in the weighting (the network's call probabilities, like its card probabilities); the play-outs make the network's own calls. Checks: the true deal is never dropped (0 of 466 decisions with the deal visible); C1 + search vs C1 +1.12 ± 0.26 (32 deals).
+- **Command:** `python -m becaccino.evaluate --x runs/c1_calls/ckpt_03200.pt:search:k=128,pool=2048 --y runs/v4_long/ckpt_03200.pt:search:k=128,pool=2048 --chunk 50`, S1 settings, in two halves run side by side on the GPU and the CPU, with different seeds, combined by deal count.
+
+| Part | Deals | C1 + search vs E4 + search |
+|---|---|---|
+| GPU | 1350 | +0.04 ± 0.08 |
+| CPU | 650 | +0.04 ± 0.11 |
+| **All** | **2000** | **+0.04 ± 0.065** |
+
+| | C1 + search | E4 + search |
+|---|---|---|
+| Network's card changed | 7.7% | 7.6% |
+| Effective deals of the 128 | 54 | 62 |
+| Dead-end deals | 1.3% | 4.3% |
+
+**Conclusion:** C1 + search leads by +0.04, within noise at 2000 deals, and the result does not separate the effect of the calls on the search from C1's own small edge (+0.014). The calls do what was intended inside the search: far fewer sampled deals run into a dead end (1.3% against 4.3%), and the weights are more selective (fewer effective deals), but this does not turn into a clear gain against a search that ignores calls. As with S2, the search absorbs most of the difference between the networks. C1 is at least as strong as E4 with or without search, and it talks, so it becomes the default of the UI.
+
+### A1 — How often the bot speaks: levels for the UI (C1, iteration 3200)
+
+**Question:** how many words should the bot say for a human partner, and at what cost? The level is a bias added to the "none" logit of the call head at play time, with no retraining.
+
+- **Measure:** greedy C1 with the bias against greedy C1 without it, 2 × 8,000 duplicate deals (seeds 4242-4243); both teams read the calls.
+
+| Bias | Leads with a word | Busso / volo / striscio | vs bias 0 | UI level |
+|---|---|---|---|---|
+| 0 | 68% | 41 / 10 / 18 | — | Tante |
+| +1 | 51% | 29 / 7 / 15 | −0.002 ± 0.008 | |
+| +2 | 34% | 18 / 5 / 11 | +0.005 ± 0.012 | Normali (default) |
+| +3 | 22% | 10 / 3 / 9 | −0.009 ± 0.013 | |
+| +4 | 14% | 5 / 2 / 6 | −0.015 ± 0.014 | Poche |
+| never | 0% | — | −0.039 ± 0.006 | |
+
+**Conclusion:** half of the words can go at no measurable cost, which leaves the more meaningful ones for a human partner: busso drops the most, striscio the least. Below about one lead in five, the bot starts to lose a little. The UI's "Parole" setting (per bot) uses 0 / +2 / +4; the browser bot and the server give the same cards and calls as the Python network (C1 export: 12,089 cards, 3 float16 near-ties; 4,000 calls, 0 differ).
+
+### P1 — More training for C1: 1200 more iterations from its last checkpoint (`runs/p1_more`) — +0.05, the network is not saturated
+
+**Question:** is the network still limited by the number of hands it has played, or has it reached what this size can learn? A cheap probe before choosing between a longer run and a larger network.
+
+- **Set-up:** C1's iteration-3200 weights (26 M hands), 1200 more iterations (9.8 M hands, +37%) with a fresh optimizer and a short schedule: learning rate 1e-4 → 3e-5 (C1 ended at about 4e-5), entropy weight 0.005 → 0.003 (C1 ended at about 0.005), new deal seed.
+- **Command:** `python -m becaccino.train --run p1_more --init runs/c1_calls/ckpt_03200.pt --calls --iters 1200 --lr 1e-4 --lr-final 3e-5 --ent 0.005 --ent-final 0.003 --seed 1 --eval-vs runs/c1_calls/ckpt_03200.pt --eval-every 50 --save-every 200`
+
+| Iteration | 400 | 600 | 800 | 1000 | 1200 |
+|---|---|---|---|---|---|
+| vs C1 (2 × 8000 deals; 4 × 8000 at 1200) | 0.00 ± 0.02 | +0.02 ± 0.02 | +0.036 ± 0.02 | +0.043 ± 0.02 | **+0.053 ± 0.014** |
+| Hidden-hand error (belief) | 0.836 | 0.833 | 0.831 | 0.836 | 0.832 (C1 0.838) |
+
+- **Final** (iteration 1200): vs C1 +0.054 / +0.048 / +0.052 / +0.058 over the four sets of 8,000 deals (seeds 4242-4245); vs heuristic +2.13 (C1 +2.12, seed 777).
+
+**Conclusion:** the gain is small but clear and grows steadily as the learning rate comes down: the network is still limited by the hands it has played, not by its size. The rate is falling (E4 gained +0.15 from three times E1's hands; here +37% more hands give +0.05), but it has not stopped. The probe cannot say how much of the gain comes from the new hands and how much from running the learning rate down a second time; either way, more training at this size still pays. The heuristic no longer separates these networks (+2.12 against +2.13): head-to-head play is the measure from here on.

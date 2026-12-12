@@ -2,13 +2,16 @@
 
 For the player to move we
   1. sample K complete deals ("worlds") consistent with everything public: the cards
-     already played, the player's own hand and every known void.  The proposal uses the
+     already played, the player's own hand, every known void and the calls made (with
+     truthful calls, a volo leaves its caller void in the suit and a striscio needs a low
+     card of the suit left in the caller's hand).  The proposal uses the
      network's own hidden-hand prediction head, so samples land where the posterior is;
   2. re-weight each world by how likely the *observed* play of the other three players is
      under the policy network (exact Bayes: "would they really have played like this with
-     those cards?"), including the trump choice;
+     those cards?"), including the trump choice and the calls;
   3. for every legal card, play it in every world and finish the hand with the policy
-     network playing all four seats (each seat still only using its own information);
+     network playing all four seats, calls included (each seat still only using its own
+     information);
   4. compare every card with the network's own choice on the same worlds (paired), and
      deviate only when the belief-weighted gain is statistically clear.
 
@@ -45,7 +48,11 @@ def sample_worlds(env: VecEnv, idx: torch.Tensor, k: int, marginals: torch.Tenso
     played_by = (owner_true[:, :, None] == seats) & played[:, :, None]
     cap = 10 - played_by.sum(1)                                         # [G, 4]
     cap = cap.masked_fill(seats[None, :] == cur[:, None], 0)
-    void_card = env.void[idx][:, :, env.CARD_SUIT].transpose(1, 2)       # [G, 40, 4]
+    void = env.void[idx].clone()                                        # [G, seat, suit]
+    if env.truthful:  # a truthful volo leaves its caller void in the suit led
+        gi, ci = (env.call_card[idx] == 2).nonzero(as_tuple=True)
+        void[gi, owner_true[gi, ci], ci // 10] = True
+    void_card = void[:, :, env.CARD_SUIT].transpose(1, 2)               # [G, 40, 4]
     allowed = unknown[:, :, None] & ~void_card & (seats[None, None, :] != cur[:, None, None])
     pref = allowed.float()
     if marginals is not None:  # [G, 40, 3] over relative seats 1..3 -> absolute seats
@@ -83,8 +90,11 @@ class SearchAgent:
     def __init__(self, actor, critic=None, worlds: int = 128, beta: float = 1.0, margin: float = 0.0,
                  z: float = 2.0, proposal: str = "belief", gamma: float = 1.0, pool: int | None = None,
                  max_batch: int = 32768, trust: bool = False, name: str = "search",
-                 critic_trump: bool = False):
+                 critic_trump: bool = False, call_bias: float = 0.0):
         self.actor, self.critic = actor, critic
+        # call_bias: added to the "none" logit of the network's calls (higher = fewer calls)
+        self.call_bias = call_bias
+        self.calls = getattr(actor, "calls", False)
         # critic_trump: choose the trump with the critic over random deals instead of the network's
         # trump head (measured slightly worse with E4: -0.015 +- 0.008 over 32,000 deals)
         self.critic_trump = critic_trump
@@ -126,6 +136,23 @@ class SearchAgent:
             out[idx] = v.argmax(1)
         return out
 
+    # ----------------------------------------------------------------- calls
+    def _net_call(self, env: VecEnv, card, obs=None, h=None):
+        """The network's call with `card` (greedy, with `call_bias`); None when not leading."""
+        if env.t % 4 != 0:
+            return None
+        if not self.calls:
+            return torch.zeros_like(card)
+        h = self.actor.hidden(obs) if h is None else h
+        lg = self.actor.call_logits(h, card, env.call_mask(card)).clone()
+        lg[:, 0] += self.call_bias
+        return lg.argmax(1)
+
+    @torch.no_grad()
+    def call(self, env: VecEnv, obs, card, mask=None):
+        out = self._net_call(env, card, obs)
+        return torch.zeros_like(card) if out is None else out
+
     # ------------------------------------------------------------- card play
     @torch.no_grad()
     def act(self, env: VecEnv, obs, legal, mask=None):
@@ -159,29 +186,43 @@ class SearchAgent:
         hist.scatter_(1, torch.where(steps >= 0, steps, torch.full_like(steps, 40)),
                       torch.arange(40, device=dev).expand(g, 40))
 
-        sim = VecEnv(g * k, device=dev)
+        sim = VecEnv(g * k, device=dev, truthful=env.truthful)
         sim.gen = env.gen
         sim.reset(owner=owner, chooser=env.chooser[idx].repeat_interleave(k))
         sim.trump_real = env.trump_real[idx].repeat_interleave(k)
+        calls = env.call_card[idx]                                          # [G, 40]
 
         # likelihood of what the others did, given each sampled world
         cand, _, _ = trump_candidates(sim)
         loglik = self.actor.trump_logits(cand).log_softmax(-1)[:, 0]
         loglik = torch.where(sim.chooser != me, loglik, torch.zeros_like(loglik))
         for tau in range(env.t):
-            a = hist[:, tau].repeat_interleave(k)
+            a_g = hist[:, tau]
+            a = a_g.repeat_interleave(k)
             o, _, lg = sim.observe()
             rows = ((sim.cur != me) & (lg.sum(1) > 1)).nonzero().flatten()  # forced moves carry no information
             if rows.numel():
                 lp = self.actor(o[rows], lg[rows]).log_softmax(-1).gather(1, a[rows][:, None]).squeeze(1)
                 loglik[rows] += lp
-            sim.step(a)
+            c = None
+            if tau % 4 == 0:
+                c = calls.gather(1, a_g[:, None]).squeeze(1).repeat_interleave(k)
+                cm = sim.call_mask(a)
+                # a world where the call made would have been against the rules (truthful volo or
+                # striscio with the sampled hand) is impossible
+                ok &= cm.gather(1, c[:, None]).squeeze(1)
+                rows = ((sim.cur != me) & ok).nonzero().flatten()
+                if self.calls and rows.numel():  # the call is evidence too, like the card
+                    lp = self.actor.call_logits(self.actor.hidden(o[rows]), a[rows], cm[rows])
+                    loglik[rows] += lp.log_softmax(-1).gather(1, c[rows][:, None]).squeeze(1)
+            sim.step(a, c)
 
         if self.debug:  # the replay must land on exactly the real public state
             rep = lambda x: x[idx].repeat_interleave(k, dim=0)  # noqa: E731
             assert sim.t == env.t and (sim.cur == rep(env.cur)).all() and (sim.units == rep(env.units)).all()
             assert (sim.lead_suit == rep(env.lead_suit)).all() and (sim.best_card == rep(env.best_card)).all()
             assert (sim.void == rep(env.void)).all() and (sim.played_step == rep(env.played_step)).all()
+            assert (sim.call_card == rep(env.call_card)).all() and (sim.cur_call == rep(env.cur_call)).all()
             assert torch.isfinite(loglik[ok]).all()
 
         logw = (self.beta * loglik - (0.0 if self.trust else logq)).masked_fill(~ok, float("-inf")).view(g, k)
@@ -208,13 +249,21 @@ class SearchAgent:
         cards = legal.float().argsort(dim=1, descending=True, stable=True)
         n_cand = int(n_legal.max().item())
         values = torch.zeros(g, n_cand, k, device=dev)
+        o_root = sim.observe()[0] if (self.calls and sim.t % 4 == 0) else None
         for j in range(n_cand):
             sim2 = sim.clone()
-            sim2.step(cards[:, j].repeat_interleave(k))
+            c0 = cards[:, j].repeat_interleave(k)
+            sim2.step(c0, self._net_call(sim, c0, o_root))
             while not sim2.done:
                 o2, _, l2 = sim2.observe()
                 act = l2.float().argmax(1)
                 rows = (l2.sum(1) > 1).nonzero().flatten()
+                if self.calls and sim2.t % 4 == 0:  # leading: the network also makes its call
+                    h = self.actor.hidden(o2)
+                    if rows.numel():
+                        act[rows] = self.actor.card_logits(h[rows], l2[rows]).argmax(1)
+                    sim2.step(act, self._net_call(sim2, act, h=h))
+                    continue
                 if rows.numel():
                     act[rows] = self.actor(o2[rows], l2[rows]).argmax(1)
                 sim2.step(act)

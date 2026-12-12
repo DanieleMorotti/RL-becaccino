@@ -1,13 +1,14 @@
 // The repo's local game against bots (src/local/LocalBotLabApp.tsx), with the bots driven by the
-// trained network instead of the MCTS bot. Screens, engine and assets are imported from src/
-// unchanged. Bots: network + search from the local Python server (default; falls back to the
-// network if the server is not running), ?bot=rl for the network alone in the browser, ?bot=mcts
-// for the original bot.
+// trained network instead of the MCTS bot. Screens, engine and assets are imported from app/src/.
+// Bots: network + search from the local Python server (default; falls back to the network if the
+// server is not running), ?bot=rl for the network alone in the browser, ?bot=mcts for the original
+// bot. A network trained with calls says words when leading (how often: per bot, in the Bot panel)
+// and reads everyone's words, the player's too.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
 import { BotDecision, BotSettings, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
 import { RlModel, chooseRlBotAction, loadRlModel } from "./rlBot";
-import { BotSearchSettings, PRESETS, chooseSearchBotAction, searchServerInfo } from "./searchBot";
+import { BotSearchSettings, PRESETS, callBias, chooseSearchBotAction, searchServerInfo } from "./searchBot";
 import SearchPanel from "./SearchPanel";
 import {
   LocalMatchSnapshot,
@@ -85,6 +86,7 @@ export default function LocalBotLabApp() {
   });
   const [rlModel, setRlModel] = useState<RlModel | null>(null);
   const [searchReady, setSearchReady] = useState(false);
+  const [serverCalls, setServerCalls] = useState(false); // the server's network says words
   const [searchSettings, setSearchSettings] = useState<Record<string, BotSearchSettings>>(() => {
     try {
       return JSON.parse(localStorage.getItem(SEARCH_SETTINGS_STORAGE_KEY) ?? "{}");
@@ -100,11 +102,12 @@ export default function LocalBotLabApp() {
   useEffect(() => {
     if (botKind !== "search" || searchReady) return;
     let cancelled = false;
-    searchServerInfo().then((agent) => {
+    searchServerInfo().then((info) => {
       if (cancelled) return;
-      if (agent) {
+      if (info) {
         setSearchReady(true);
-        toast.success(`Bot: ${agent}`);
+        setServerCalls(info.calls);
+        toast.success(`Bot: ${info.agent}`);
       } else {
         toast.error("Server di ricerca non attivo (python -m becaccino.serve): uso la rete da sola.");
         setBotKind("rl");
@@ -122,7 +125,7 @@ export default function LocalBotLabApp() {
       .then((model) => {
         if (cancelled) return;
         setRlModel(model);
-        toast.success("Bot: rete neurale (RL)");
+        toast.success(`Bot: rete neurale (RL)${model.calls ? ", con le parole" : ""}`);
       })
       .catch((error) => {
         if (cancelled) return;
@@ -285,7 +288,7 @@ export default function LocalBotLabApp() {
       try {
         decision =
           botKind === "rl" && rlModel
-            ? chooseRlBotAction(rlModel, current, player.id)
+            ? chooseRlBotAction(rlModel, current, player.id, callBias(searchSettings[player.id]))
             : chooseBotAction(current, player.id, botSettings);
         if (decision.kind === "choose_briscola") {
           return chooseBriscola(current, player.id, decision.action);
@@ -329,10 +332,12 @@ export default function LocalBotLabApp() {
   return (
     <>
       <Toaster position="top-center" richColors />
-      {match && botKind === "search" && searchReady ? (
+      {match && ((botKind === "search" && searchReady) || (botKind === "rl" && rlModel)) ? (
         <SearchPanel
           bots={match.players.filter((player) => player.isBot)}
           humanTeam={match.room.teamByPlayer[match.currentUser.uid]}
+          canSearch={botKind === "search"}
+          calls={botKind === "search" ? serverCalls : Boolean(rlModel?.calls)}
           settings={searchSettings}
           onChange={(botId, settings) => setSearchSettings((current) => ({ ...current, [botId]: settings }))}
         />

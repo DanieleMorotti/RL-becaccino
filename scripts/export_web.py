@@ -3,7 +3,8 @@
     python scripts/export_web.py runs/v2/latest.pt            # -> web/becaccino-rl.bin
 
 File layout: "BRL1" | uint32 header length | JSON header | float16 little-endian tensors.
-Only what is needed to play is exported (trunk, card head, trump head); about 4 MB.
+Only what is needed to play is exported (trunk, card head, trump head, and the call head of a
+network trained with calls); about 4 MB.
 """
 import json
 import struct

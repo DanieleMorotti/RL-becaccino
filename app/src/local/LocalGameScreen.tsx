@@ -284,6 +284,11 @@ export default function LocalGameScreen({
               className="h-full w-full rounded-lg object-contain"
             />
           ) : null}
+          {tableEntry?.callWord ? (
+            <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950 shadow-md">
+              {tableEntry.callWord}
+            </span>
+          ) : null}
           {!tableEntry && isBotThinking ? (
             <Loader2 className="h-5 w-5 animate-spin text-emerald-200/80" />
           ) : null}

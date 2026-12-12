@@ -1,7 +1,7 @@
 // Bot driven by the policy network trained in rl/ (self-play PPO).
 // The weights come from `scripts/export_web.py` (web/becaccino-rl.bin).
 // The observation built here must stay identical to `VecEnv.observe` in rl/becaccino/venv.py;
-// `rl/scripts/check_web_export.py` verifies that both sides pick the same cards.
+// `rl/scripts/check_web_export.py` verifies that both sides pick the same cards and calls.
 import { LocalMatchSnapshot, TableEntry, getCurrentHandHistory, getPlayer } from "../app/src/lib/becaccinoEngine";
 import { parseCard } from "../app/src/lib/gameLogic";
 import type { BotDecision } from "../app/src/lib/bot/becaccinoBot";
@@ -11,7 +11,13 @@ export const RANK_KEYS = ["4", "5", "6", "7", "F", "H", "K", "1", "2", "3"]; // 
 const RANK_UNITS = [0, 0, 0, 0, 1, 1, 1, 3, 1, 1];
 const CARD_F = 26;
 const GLOBAL_F = 51;
-const OBS_DIM = 40 * CARD_F + GLOBAL_F;
+const ACTOR_DIM = 40 * CARD_F + GLOBAL_F; // observation without calls
+// Calls block (after ACTOR_DIM): card led with each call [40 x 3], each relative seat has called each
+// call on each suit [4 x 4 x 3], call of the current trick [3]. Only networks trained with calls read it.
+export const CALL_WORDS = ["Busso", "Volo", "Striscio"]; // call ids 1, 2, 3 (0 = none)
+const CALL_DIM = 40 * 3 + 4 * 4 * 3 + 3;
+const OBS_DIM = ACTOR_DIM + CALL_DIM;
+const LOW_RANKS = 7; // striscio talks about the cards below the ace (4 .. K)
 const TOTAL_UNITS = 35;
 const G0 = 40 * CARD_F;
 const READ_DIM = 7 * 12 + 2 * 3 * 40;
@@ -134,6 +140,7 @@ export class RlModel {
   private blocks: number;
   private width: number;
   private read: boolean; // the network also takes the read features
+  readonly calls: boolean; // the network reads the calls and has a call head
 
   constructor(buffer: ArrayBuffer) {
     const view = new DataView(buffer);
@@ -146,6 +153,7 @@ export class RlModel {
     this.blocks = header.blocks;
     this.width = header.width;
     this.read = Boolean(header.read);
+    this.calls = Boolean(header.calls);
     const dataStart = 8 + headerLength;
     for (const info of header.tensors as TensorInfo[]) {
       const values = new Float32Array(info.length);
@@ -216,12 +224,14 @@ export class RlModel {
     return out;
   }
 
-  private trunk(obs: Float32Array) {
-    let input = obs;
+  /** Last hidden layer for a full observation (OBS_DIM); networks without calls read only its first ACTOR_DIM. */
+  hidden(obs: Float32Array) {
+    const dim = this.calls ? OBS_DIM : ACTOR_DIM;
+    let input = obs.subarray(0, dim);
     if (this.read) {
-      input = new Float32Array(OBS_DIM + READ_DIM);
-      input.set(obs);
-      input.set(readFeatures(obs), OBS_DIM);
+      input = new Float32Array(dim + READ_DIM);
+      input.set(obs.subarray(0, dim));
+      input.set(readFeatures(obs), dim);
     }
     let x = gelu(this.sparseLinear("trunk.inp", input));
     for (let b = 0; b < this.blocks; b += 1) {
@@ -234,12 +244,26 @@ export class RlModel {
     return gelu(this.layerNorm("trunk.norm", x));
   }
 
-  cardLogits(obs: Float32Array) {
-    return this.linear("card_head", this.trunk(obs));
+  cardLogits(h: Float32Array) {
+    return this.linear("card_head", h);
+  }
+
+  /** Logits of busso, volo, striscio against no call (0) for leading with `card`. */
+  callLogits(h: Float32Array, card: number) {
+    const weight = this.get("call_head.weight");
+    const bias = this.get("call_head.bias");
+    const out = [0, 0, 0];
+    for (let k = 0; k < 3; k += 1) {
+      const o = card * 3 + k;
+      let sum = bias[o];
+      for (let i = 0; i < h.length; i += 1) sum += weight[o * h.length + i] * h[i];
+      out[k] = sum;
+    }
+    return out;
   }
 
   trumpScore(obs: Float32Array) {
-    return this.linear("trump_head", this.trunk(obs))[0];
+    return this.linear("trump_head", this.hidden(obs))[0];
   }
 }
 
@@ -281,6 +305,7 @@ function beats(card: number, best: number) {
 interface Encoded {
   obs: Float32Array;
   legal: number[];
+  inHand: Uint8Array;
 }
 
 /**
@@ -304,6 +329,8 @@ function encodeObservation(match: LocalMatchSnapshot, playerId: string, trump: n
   const playedRel = new Int32Array(40);
   const won = new Uint8Array(40);
   const voids = [0, 1, 2, 3].map(() => [false, false, false, false]);
+  const obs = new Float32Array(OBS_DIM);
+  const callOf = (entry: TableEntry) => CALL_WORDS.indexOf(entry.callWord ?? "") + 1; // 0 = none
   const readEntries = (entries: TableEntry[], firstStep: number) => {
     const leadSuit = entries.length ? Math.floor(canonicalId(entries[0].card, trump) / 10) : -1;
     entries.forEach((entry, index) => {
@@ -313,6 +340,11 @@ function encodeObservation(match: LocalMatchSnapshot, playerId: string, trump: n
       if (index > 0 && Math.floor(id / 10) !== leadSuit) {
         voids[rel(entry.playerId)][leadSuit] = true;
       }
+      const call = index === 0 ? callOf(entry) : 0;
+      if (call > 0) {
+        obs[ACTOR_DIM + id * 3 + call - 1] = 1;
+        obs[ACTOR_DIM + 120 + rel(entry.playerId) * 12 + leadSuit * 3 + call - 1] = 1;
+      }
     });
   };
   tricks.forEach((trick, index) => {
@@ -321,6 +353,8 @@ function encodeObservation(match: LocalMatchSnapshot, playerId: string, trump: n
     if (winning) won[canonicalId(winning.card, trump)] = 1;
   });
   readEntries(table, tricks.length * 4);
+  const currentCall = table.length ? callOf(table[0]) : 0;
+  if (currentCall > 0) obs[ACTOR_DIM + 168 + currentCall - 1] = 1;
 
   const inHand = new Uint8Array(40);
   for (const card of player.hand) inHand[canonicalId(card, trump)] = 1;
@@ -357,7 +391,6 @@ function encodeObservation(match: LocalMatchSnapshot, playerId: string, trump: n
     }
   }
 
-  const obs = new Float32Array(OBS_DIM);
   const firstTableStep = 4 * Math.floor(t / 4);
   for (let suit = 0; suit < 4; suit += 1) {
     let higherUnseen = 0;
@@ -405,10 +438,43 @@ function encodeObservation(match: LocalMatchSnapshot, playerId: string, trump: n
   }
   obs[g + 49] = bestRel === 2 ? 1 : 0;
   obs[g + 50] = trumpPhase ? 1 : 0;
-  return { obs, legal };
+  return { obs, legal, inHand };
 }
 
-export function chooseRlBotAction(model: RlModel, match: LocalMatchSnapshot, playerId: string): BotDecision {
+/** Calls allowed when leading with `card` (canonical id), as `VecEnv.call_mask` with truthful calls:
+ * busso always, volo if it is the last card of its suit in hand, striscio if another card of that
+ * suit below the ace is left. */
+function callMask(inHand: Uint8Array, card: number) {
+  const suit = Math.floor(card / 10);
+  let others = 0;
+  let low = 0;
+  for (let c = suit * 10; c < suit * 10 + 10; c += 1) {
+    if (!inHand[c] || c === card) continue;
+    others += 1;
+    if (c % 10 < LOW_RANKS) low += 1;
+  }
+  return [true, true, others === 0, low > 0];
+}
+
+/**
+ * The network's call for leading with `card`: the most likely allowed call, after adding `callBias`
+ * to "no call" (0: as trained, about two leads in three; higher: fewer calls). Returns the word or null.
+ */
+function chooseCall(model: RlModel, h: Float32Array, inHand: Uint8Array, card: number, callBias: number) {
+  const mask = callMask(inHand, card);
+  const logits = [callBias, ...model.callLogits(h, card)];
+  let best = 0;
+  for (let k = 1; k < 4; k += 1) if (mask[k] && logits[k] > logits[best]) best = k;
+  return best ? CALL_WORDS[best - 1] : null;
+}
+
+/** `callBias`: added to the "no call" logit when the bot leads (0: as trained; higher: fewer calls). */
+export function chooseRlBotAction(
+  model: RlModel,
+  match: LocalMatchSnapshot,
+  playerId: string,
+  callBias = 0
+): BotDecision {
   const room = match.room;
   const player = getPlayer(match, playerId);
   if (!player) {
@@ -432,11 +498,12 @@ export function chooseRlBotAction(model: RlModel, match: LocalMatchSnapshot, pla
   }
 
   const trump = SUIT_KEYS.indexOf(room.briscolaSuit);
-  const { obs, legal } = encodeObservation(match, playerId, trump, false);
+  const { obs, legal, inHand } = encodeObservation(match, playerId, trump, false);
   if (!legal.length) {
     throw new Error("Nessuna carta giocabile per il bot.");
   }
-  const logits = model.cardLogits(obs);
+  const h = model.hidden(obs);
+  const logits = model.cardLogits(h);
   const top = Math.max(...legal.map((c) => logits[c]));
   const weights = legal.map((c) => Math.exp(logits[c] - top));
   const total = weights.reduce((sum, w) => sum + w, 0);
@@ -448,11 +515,15 @@ export function chooseRlBotAction(model: RlModel, match: LocalMatchSnapshot, pla
       prior: weights[index] / total,
     }))
     .sort((a, b) => b.value - a.value);
+  const chosen = legal.reduce((best, c) => (logits[c] > logits[best] ? c : best), legal[0]);
+  const callWord = model.calls && !room.table.length ? chooseCall(model, h, inHand, chosen, callBias) : null;
   return {
     kind: "play_card",
     action: candidates[0].action,
-    summary: `${player.name} gioca ${candidates[0].action} (rete RL, ${(candidates[0].prior * 100).toFixed(0)}%).`,
+    summary:
+      `${player.name} gioca ${candidates[0].action}${callWord ? ` (${callWord})` : ""}` +
+      ` (rete RL, ${(candidates[0].prior * 100).toFixed(0)}%).`,
     candidates: candidates.slice(0, 5),
-    callWord: null,
+    callWord,
   };
 }

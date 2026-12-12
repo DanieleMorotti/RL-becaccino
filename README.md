@@ -28,10 +28,15 @@ lost (a hand is worth 11), with a 95% interval.
 "Network" is E1 (`runs/v2/ckpt_01200.pt`) playing its most likely move, with no search. Match win
 rates are bootstrapped from the hands played.
 
-The default network is now **E4** (`runs/v4_long/ckpt_03200.pt`): the same recipe and size as E1,
-trained on about three times as many hands. Head to head it beats E1 by **+0.15 ± 0.015** points
-per hand (32,000 duplicate deals) and the heuristic by +2.07 (E1 +2.01 on the same deals); it is
-just as fast. The table above has not been re-measured with it.
+**E4** (`runs/v4_long/ckpt_03200.pt`) is the same recipe and size as E1, trained on about three
+times as many hands. Head to head it beats E1 by **+0.15 ± 0.015** points per hand (32,000
+duplicate deals) and the heuristic by +2.07 (E1 +2.01 on the same deals); it is just as fast.
+
+The UI's default network is now **C1** (`runs/c1_calls/ckpt_03200.pt`): E4's recipe, trained from
+scratch with the call words (busso, volo, striscio, truthful). Against E4 it is +0.014 ± 0.008
+with the network alone and +0.04 ± 0.065 with search on both sides (2,000 deals); its own words are
+worth +0.039 ± 0.006 against the same network kept silent. The table above has not been
+re-measured with E4 or C1.
 
 Two things to read from this:
 - The network alone beats the app's bot clearly, and it answers instantly (one forward pass of
@@ -68,16 +73,23 @@ The "Bot" button (bottom left) sets how each bot plays: network alone or network
 search settings (`k` deals played out, `pool` deals weighted, `z` confidence needed to override the
 network). "Normale" is the tested setting; the others are not measured yet.
 
+With a network trained with call words (`--calls`), the bots say busso, volo or striscio when they
+lead, always truthfully, and read everyone's words, yours too; the word shows on the led card.
+"Parole" in the same panel sets how often each bot speaks, with a bias on "no call" (no
+retraining): "Tante" is the network as trained (68% of leads), "Normali" (default, 34%) plays just
+as strongly, "Poche" (14%) keeps only its most confident words and loses about 0.015 points per
+hand. The terminal game (`becaccino.play`) has the same words and levels (`--words many | normal | few`).
+The bots take your volo and striscio as true: a false one misleads them, and the search falls back
+to the network's card when no deal fits what was said.
+
 The server receives only what the bot to move can see (its hand, the briscola, who chose it, the
-cards played this hand). The weights for the browser (`web/becaccino-rl.bin`, 4.3 MB) are not
+cards and words played this hand). The weights for the browser (`web/becaccino-rl.bin`, about 4.5 MB) are not
 versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
-python scripts/export_web.py runs/v4_long/ckpt_03200.pt
-python scripts/check_web_export.py runs/v4_long/ckpt_03200.pt 300   # browser code vs Python, card by card
+python scripts/export_web.py runs/c1_calls/ckpt_03200.pt
+python scripts/check_web_export.py runs/c1_calls/ckpt_03200.pt 300   # browser code vs Python, card by card (and call by call)
 ```
-
-The bots never say a call word and do not read yours.
 
 ## Setup
 
@@ -94,7 +106,7 @@ npm install   # web UI, and the bridge to the app's TypeScript bot and engine
 
 The commands below assume the environment is active.
 
-Trained weights are not versioned. To play, put the network at `runs/v4_long/ckpt_03200.pt` (the
+Trained weights are not versioned. To play, put the network at `runs/c1_calls/ckpt_03200.pt` (the
 UI's default; `RL_CKPT` picks another checkpoint) and its browser export in `web/becaccino-rl.bin`
 (or rebuild it with `scripts/export_web.py`).
 
@@ -102,9 +114,11 @@ UI's default; `RL_CKPT` picks another checkpoint) and its browser export in `web
 
 ```bash
 # play in the terminal: you are South, partner and opponents are the bot
-python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt            # raw network
-python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --search   # with search, slower
-python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt --hint     # shows the bot's move for your seat
+python -m becaccino.play                                     # raw network (C1, with call words)
+python -m becaccino.play --search                            # with search, slower
+python -m becaccino.play --hint                              # shows the bot's move (and word) for your seat
+python -m becaccino.play --words few                         # bots say fewer words (many | normal | few)
+python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt   # another network (E4: no words)
 
 # train (resumable)
 python -m becaccino.train --run v3 --iters 1200
@@ -171,8 +185,10 @@ over sampled deals overrates cards that only work when you know where everything
 
 ## Limits and assumptions
 
-- **No calls.** "Busso", "striscio", "volo" are not modelled: the agent neither says nor listens
-  to them. The engine does not enforce them and the app's bot only uses them as partner hints.
+- **Calls only truthful.** The calls network (`--calls`) says busso, volo and striscio and reads
+  them, but only as truthful signals: volo is the last card of its suit, striscio leaves another
+  card of that suit below the ace. It has never seen a bluff. The engine does not enforce the
+  words, so a human can say a false one.
 - **Hand points, not match points.** The agent maximises the expected point difference of the
   current hand. It does not play differently at 28-30 than at 0-0.
 - **No maraffa bonus**, because the engine has none.

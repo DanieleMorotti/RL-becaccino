@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from .venv import SUITS, VecEnv, card_id, card_name
+from .venv import CALLS, SUITS, VecEnv, card_id, card_name
 
 RL = Path(__file__).resolve().parents[1]
 
@@ -45,16 +45,22 @@ class _Worker:
 
 class TSBotAgent:
     """A bot running in the web app's own TypeScript code: the PUCT + heuristics bot (default,
-    including its call words between partners) or the exported network (`bot="rl"`)."""
+    including its call words between partners) or the exported network (`bot="rl"`).
+
+    The TS bots read every call made at the table. The exported network's own calls go into the
+    simulator (`call`), with `call_bias` added to its "no call" logit; the PUCT bot's calls are only
+    remembered for its own requests, so the Python players never see them."""
 
     name = "ts-bot"
 
-    def __init__(self, workers: int = 8, settings: dict | None = None, bot: str = "mcts"):
+    def __init__(self, workers: int = 8, settings: dict | None = None, bot: str = "mcts", call_bias: float = 0.0):
         self.bot = bot
         self.workers = [_Worker() for _ in range(workers)]
         self.pool = ThreadPoolExecutor(max_workers=workers)
         self.settings = settings or {}
-        self.calls: dict[tuple[int, int], str] = {}  # (env index, trick) -> call word said by the leader
+        self.call_bias = call_bias
+        self.calls: dict[tuple[int, int], str] = {}  # (env index, trick) -> call word said by the PUCT bot
+        self.last_call: dict[int, int] = {}  # env index -> call of the exported network's last lead
 
     def close(self):
         for w in self.workers:
@@ -63,6 +69,7 @@ class TSBotAgent:
 
     def reset(self):
         self.calls.clear()
+        self.last_call.clear()
 
     # --------------------------------------------------------------- requests
     def _request(self, state: dict, e: int) -> dict:
@@ -79,7 +86,8 @@ class TSBotAgent:
         played.sort()
         entries = [{"seat": ts(owner[c]), "card": real(c)} for _, c in played]
         for k in range(0, len(entries), 4):
-            word = self.calls.get((e, k // 4))
+            call = state["call"][e][played[k][1]]
+            word = CALLS[call] if call else self.calls.get((e, k // 4))
             if word:
                 entries[k]["callWord"] = word
         n_done = (len(entries) // 4) * 4
@@ -92,7 +100,7 @@ class TSBotAgent:
             "trump": SUITS[trump] if trump >= 0 else None, "chooser": ts(state["chooser"][e]),
             "table": entries[n_done:], "history": history,
             "unitsA": int(state["units"][e][0]), "unitsB": int(state["units"][e][1]),
-            "settings": self.settings, "bot": self.bot,
+            "settings": self.settings, "bot": self.bot, "callBias": self.call_bias,
         }
 
     def _ask_all(self, env: VecEnv, mask: torch.Tensor | None):
@@ -100,7 +108,7 @@ class TSBotAgent:
             "owner": env.owner.cpu().tolist(), "step": env.played_step.cpu().tolist(),
             "trump": env.trump_real.cpu().tolist(), "cur": env.cur.cpu().tolist(),
             "chooser": env.chooser.cpu().tolist(), "units": env.units.cpu().tolist(),
-            "won": env.won.cpu().tolist(),
+            "won": env.won.cpu().tolist(), "call": env.call_card.cpu().tolist(),
         }
         idxs = range(env.N) if mask is None else mask.nonzero().flatten().cpu().tolist()
         requests = [self._request(state, e) for e in idxs]
@@ -122,5 +130,13 @@ class TSBotAgent:
         for e, reply in zip(idxs, replies):
             out[e] = (card_id(reply["action"]) - 10 * state["trump"][e]) % 40
             if reply.get("callWord") and env.t % 4 == 0:
-                self.calls[(e, env.t // 4)] = reply["callWord"]
+                if self.bot == "rl":
+                    self.last_call[e] = CALLS.index(reply["callWord"])
+                else:
+                    self.calls[(e, env.t // 4)] = reply["callWord"]
+        return out.to(env.device)
+
+    def call(self, env: VecEnv, obs, card, mask=None):
+        """The exported network's call with the card it just chose (asked in `act`); 0 otherwise."""
+        out = torch.tensor([self.last_call.pop(e, 0) for e in range(env.N)], dtype=torch.long)
         return out.to(env.device)

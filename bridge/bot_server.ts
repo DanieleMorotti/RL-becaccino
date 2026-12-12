@@ -25,6 +25,7 @@ interface Request {
   unitsB: number;
   settings?: Record<string, number>;
   bot?: "mcts" | "rl";
+  callBias?: number; // exported network: added to its "no call" logit
 }
 
 let rlModel: RlModel | null = null;
@@ -100,7 +101,7 @@ rl.on("line", (line) => {
     const settings = { ...DEFAULT_BOT_SETTINGS, ...(req.settings ?? {}) };
     const decision =
       req.bot === "rl"
-        ? chooseRlBotAction(getRlModel(), buildMatch(req), ids[req.seat])
+        ? chooseRlBotAction(getRlModel(), buildMatch(req), ids[req.seat], req.callBias ?? 0)
         : chooseBotAction(buildMatch(req), ids[req.seat], settings);
     process.stdout.write(
       JSON.stringify({ id: req.id, action: decision.action, callWord: decision.callWord ?? null }) + "\n"
