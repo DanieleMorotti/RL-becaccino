@@ -10,7 +10,7 @@ Agent specs:
     <checkpoint.pt>:sample                             policy network, sampling
     <checkpoint.pt>:qsearch:q=<oracle_q.pt>[,k=..,pool=..,z=..,beta=..]  same search, learned per-card values instead of play-outs
     SPEC_A+SPEC_B                                      a team of two different players (A in seat 0/1, B in seat 2/3)
-    <checkpoint.pt>:search[:k=128,pool=2048,z=2,beta=1,margin=0,proposal=belief|uniform,trump=critic|net,trust=0|1]  network + search
+    <checkpoint.pt>:search[:k=128,pool=2048,z=2,beta=1,margin=0,proposal=belief|uniform,trump=net|critic,trust=0|1]  network + search (trump: network head by default)
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def make_agent(spec: str, device, workers: int = 8):
         from .search import SearchAgent
         actor, critic = load_checkpoint(path, device, with_critic=True)
         kw = dict(item.split("=") for item in parts[2].split(",")) if len(parts) > 2 else {}
-        return SearchAgent(actor, critic if kw.get("trump", "critic") == "critic" else None,
+        return SearchAgent(actor, critic, critic_trump=kw.get("trump", "net") == "critic",
                            worlds=int(kw.get("k", 128)), beta=float(kw.get("beta", 1.0)),
                            margin=float(kw.get("margin", 0.0)), z=float(kw.get("z", 2.0)),
                            proposal=kw.get("proposal", "belief"), gamma=float(kw.get("gamma", 1.0)),

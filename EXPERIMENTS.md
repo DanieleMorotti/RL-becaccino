@@ -356,3 +356,59 @@ The forward time with read features includes computing them from the observation
 (Per-iteration scores over the same 4,000 deals at every evaluation, ± 0.04-0.06. That fixed set keeps checkpoints comparable but understates this pair: on it iteration 3200 scores +0.08, on four other sets of 4,000 deals +0.15 to +0.18. Final numbers come only from the four 8,000-deal sets.)
 
 **Conclusion:** E1 was limited by training length. With three times the hands the same network is +0.15 points per hand stronger head to head (each of the four 8,000-deal sets between +0.14 and +0.16), the largest gain of the network alone so far, at no cost in play. With the same number of hands as E1 it was still behind (−0.09 at iteration 1200, learning rate still high), so the gain comes from the longer schedule as a whole, not from more hands at the end. E4 replaces E1 as the default network in the UI and the terminal (browser export checked: 9,059 decisions, 0 differ).
+
+### J2 — An exploiter trained from scratch against E4 (`runs/j2_exploit`) — no weakness found
+
+**Question:** J1 started its exploiter from E1's own weights, which may share E1's blind spots. A fresh network trained only to beat E4, with E4's full schedule, is the stronger test: if self-play stopped short of good play, it should find a style that beats E4.
+
+- **Set-up:** as J1 (`train.py --opponent`): one team is E4, fixed and greedy; the other learns by PPO from fresh weights, with E1's and E4's settings and schedule. Only the learner's decisions are trained, so an iteration is about 40% cheaper than self-play.
+- **Command:** `python -m becaccino.train --run j2_exploit --iters 3600 --opponent runs/v4_long/ckpt_03200.pt --eval-vs runs/v4_long/ckpt_03200.pt --save-every 200`. Stopped after iteration 2800 (learning rate at 15% of its maximum, the curve flat since about 2400); about 4.5 hours.
+
+| Iteration | 200 | 600 | 1200 | 1800 | 2400 | 2800 |
+|---|---|---|---|---|---|---|
+| vs E4 (training deals) | −0.73 | −0.41 | −0.27 | −0.14 | −0.12 | −0.11 |
+| vs heuristic | +1.42 | +1.67 | +1.80 | +1.85 | +1.90 | +1.96 |
+
+- **Final** (iteration 2800, 4 × 8,000 duplicate deals, seeds 4242-4245): against E4 **−0.12 ± 0.016** (−0.10 to −0.14 per set); against E1 −0.05 ± 0.016; against the heuristic +1.91 (8,000 deals).
+
+**Conclusion:** a network trained only to beat E4, with as many hands as E4 itself, ends 0.12 points per hand below it. There is no weakness in E4 that this kind of training finds, so training against exploiters (a league) is not worth it here. If anything the exploiter is a little specialised (it loses 0.12 to E4 and only 0.05 to E1, although E4 is 0.15 stronger than E1), but that is far from beating E4. Together with J1: self-play has not stalled in an exploitable spot; the remaining gains are in the parts of the game not yet modelled (call words, match score), in the search, and in size.
+
+### E5 — PPO sample efficiency: 4 epochs, GAE λ 0.95 (`runs/s_epochs4`, `runs/s_lam95`) — both worse than E1
+
+**Question:** E4 showed that E1 was limited by data. Before training longer or larger, could the same hands be used better? Only the learning rate had been varied (E3). Two single changes to E1's recipe, each 1200 iterations with E1's seed and judged against E1 itself (the same recipe at the same length):
+
+- **4 epochs** instead of 2 (`--epochs 4`): each batch is reused twice as often.
+- **GAE λ 0.95** instead of 0.8 (`--lam 0.95`): the advantage leans more on the actual game outcome and less on the critic.
+- **Commands:** `python -m becaccino.train --run s_epochs4 --iters 1200 --epochs 4 --eval-vs runs/v2/ckpt_01200.pt` and the same with `--run s_lam95 --lam 0.95`.
+
+| Iteration | 200 | 400 | 600 | 800 | 1000 | 1200 |
+|---|---|---|---|---|---|---|
+| 4 epochs vs final E1 (training deals) | −0.44 | −0.30 | −0.23 | −0.17 | −0.05 | −0.04 |
+| λ 0.95 vs final E1 (training deals) | −0.55 | −0.36 | −0.22 | −0.16 | −0.13 | −0.08 |
+| 4 epochs vs heuristic | +1.72 | +1.82 | +1.90 | +1.95 | +1.97 | +2.02 |
+| λ 0.95 vs heuristic | +1.70 | +1.79 | +1.85 | +1.92 | +1.95 | +1.97 |
+| E1 vs heuristic | +1.75 | +1.86 | +1.91 | +1.95 | +2.03 | +2.03 |
+
+- **Final** (iteration 1200, 4 × 8,000 duplicate deals, seeds 4242-4245):
+
+| | vs E1 | each set | vs heuristic (8,000 deals; E1 +2.01) | Cost per iteration |
+|---|---|---|---|---|
+| 4 epochs | **−0.021 ± 0.008** | −0.017 to −0.024 | +1.96 | about twice E1's |
+| λ 0.95 | **−0.079 ± 0.008** | −0.056 to −0.105 | +1.94 | as E1 |
+
+**Conclusion:** neither change helps; E1's settings stay. Four epochs move the policy about twice as far per iteration (KL 0.03-0.05 against 0.02) without learning more per hand, and cost twice the time. With λ 0.95 the critic explains less of the return (0.935 against 0.977) and the policy ends clearly weaker: with a critic that sees all hands, leaning on it (λ 0.8) is the better trade. With E3 (learning-rate schedule), the PPO settings around E1's recipe are now checked in all three directions; the gain from more data (E4) is not available more cheaply by reusing data.
+
+### S2 — Search on top of E4 against search on top of E1 — most of the network's gain is absorbed by the search
+
+**Question:** E4 beats E1 by +0.15 per hand as a network alone. Does the gain survive when both play with the search (S1 settings: K = 128 from 2048, `z` 2, trump from the network's head)?
+
+- **Command:** `python -m becaccino.evaluate --x runs/v4_long/ckpt_03200.pt:search:k=128,pool=2048 --y runs/v2/ckpt_01200.pt:search:k=128,pool=2048 --deals 2000 --chunk 50`, CPU, played in three parts (1400 + 300 + 300 deals, different seeds, combined by deal count).
+
+| Part | Deals | E4 + search vs E1 + search |
+|---|---|---|
+| 1 | 1400 | +0.12 ± 0.08 |
+| 2 | 300 | −0.05 ± 0.15 |
+| 3 | 300 | +0.01 ± 0.16 |
+| **All** | **2000** | **+0.08 ± 0.065** |
+
+**Conclusion:** with the search on both sides, E4's advantage shrinks from +0.15 to about +0.08, not distinguishable from zero at 2000 deals (about 15 hours of CPU). The search corrects much of what separates the two networks, at least against opponents that play like the networks. Gains of the network alone reach the browser bot (no search) in full, and only partly the search bot.

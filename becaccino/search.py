@@ -82,8 +82,12 @@ def sample_worlds(env: VecEnv, idx: torch.Tensor, k: int, marginals: torch.Tenso
 class SearchAgent:
     def __init__(self, actor, critic=None, worlds: int = 128, beta: float = 1.0, margin: float = 0.0,
                  z: float = 2.0, proposal: str = "belief", gamma: float = 1.0, pool: int | None = None,
-                 max_batch: int = 32768, trust: bool = False, name: str = "search"):
+                 max_batch: int = 32768, trust: bool = False, name: str = "search",
+                 critic_trump: bool = False):
         self.actor, self.critic = actor, critic
+        # critic_trump: choose the trump with the critic over random deals instead of the network's
+        # trump head (measured slightly worse with E4: -0.015 +- 0.008 over 32,000 deals)
+        self.critic_trump = critic_trump
         # trust: take the deals as drawn from the hidden-hand head, without correcting the proposal back
         # to a uniform prior (with beta 0 this is the head's own inference and nothing else)
         self.trust = trust
@@ -99,11 +103,11 @@ class SearchAgent:
     # ----------------------------------------------------------------- trump
     @torch.no_grad()
     def choose_trump(self, env: VecEnv, mask=None):
-        """Network choice; with a critic, pick the trump with the best average critic value
+        """Network choice; with `critic_trump`, the trump with the best average critic value
         over random deals of the 30 unseen cards (nothing has been observed yet)."""
         cand, _, _ = trump_candidates(env)
         out = self.actor.trump_logits(cand).argmax(1)
-        if self.critic is None:
+        if self.critic is None or not self.critic_trump:
             return out
         idx_all = (torch.arange(env.N, device=env.device) if mask is None else mask.nonzero().flatten())
         for idx in idx_all.split(max(1, self.max_batch // (4 * self.k))):
