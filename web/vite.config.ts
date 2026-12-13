@@ -36,7 +36,7 @@ function searchServer(): Plugin {
         ? [process.env.RL_PYTHON]
         : [path.join(rl, ".venv", "Scripts", "python.exe"), path.join(rl, ".venv", "bin", "python")];
       const python = candidates.find((p) => fs.existsSync(p) || !path.isAbsolute(p));
-      const ckpt = path.resolve(rl, process.env.RL_CKPT ?? path.join("runs", "c1_calls", "ckpt_03200.pt"));
+      const ckpt = path.resolve(rl, process.env.RL_CKPT ?? path.join("runs", "l1_long", "ckpt_07200.pt"));
       if (!python || !fs.existsSync(ckpt)) {
         const missing = python ? ckpt : candidates.join(" or ") + (process.env.RL_PYTHON ? "" : " (or set RL_PYTHON)");
         server.config.logger.warn(`search server not started (missing ${missing}): bots use the network alone`);

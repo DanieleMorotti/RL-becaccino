@@ -68,7 +68,7 @@ def main(ckpt: str, n: int = 200, web_bin: str | None = None):
             call = torch.multinomial(cl.softmax(-1), 1, generator=env.gen).squeeze(1)
         env.step(move, call)
     web.close()
-    print(f"{total} decisions compared, {diff} differ ({close} of those are near-ties from float16 rounding)")
+    print(f"{total} decisions compared, {diff} differ ({close} of those are near-ties from weight rounding)")
     bad = diff - close
     if actor.calls:
         print(f"{calls} calls compared ({said} with a word), {calls_diff} differ ({calls_close} near-ties)")

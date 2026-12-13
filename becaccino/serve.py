@@ -1,7 +1,7 @@
 """Local HTTP server that plays network + search for the web UI (`web/`).
 
-    python -m becaccino.serve --ckpt runs/c1_calls/ckpt_03200.pt            # network + search
-    python -m becaccino.serve --ckpt runs/c1_calls/ckpt_03200.pt --plain    # network only
+    python -m becaccino.serve --ckpt runs/l1_long/ckpt_07200.pt            # network + search
+    python -m becaccino.serve --ckpt runs/l1_long/ckpt_07200.pt --plain    # network only
 
 POST /act with what the player to move knows, nothing more:
     {"trump": suit or null, "chooser": seat, "hand": [cards], "plays": [[seat, card, call], ...],

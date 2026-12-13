@@ -32,11 +32,17 @@ rates are bootstrapped from the hands played.
 times as many hands. Head to head it beats E1 by **+0.15 ± 0.015** points per hand (32,000
 duplicate deals) and the heuristic by +2.07 (E1 +2.01 on the same deals); it is just as fast.
 
-The UI's default network is now **C1** (`runs/c1_calls/ckpt_03200.pt`): E4's recipe, trained from
-scratch with the call words (busso, volo, striscio, truthful). Against E4 it is +0.014 ± 0.008
-with the network alone and +0.04 ± 0.065 with search on both sides (2,000 deals); its own words are
-worth +0.039 ± 0.006 against the same network kept silent. The table above has not been
-re-measured with E4 or C1.
+**C1** (`runs/c1_calls/ckpt_03200.pt`) is E4's recipe, trained from scratch with the call words
+(busso, volo, striscio, truthful). Against E4 it is +0.014 ± 0.008 with the network alone and
++0.04 ± 0.065 with search on both sides (2,000 deals); its own words are worth +0.039 ± 0.006
+against the same network kept silent.
+
+The default network of the UI and the terminal is now **L1** (`runs/l1_long/ckpt_07200.pt`): C1's
+recipe from scratch with twice the hands (59 M, about 12 hours). It beats C1 by
+**+0.126 ± 0.015** with the network alone (32,000 duplicate deals), and C1 continued for 1,200
+more iterations by +0.087 ± 0.015. With search on both sides the gap almost vanishes
+(+0.03 ± 0.065 over 2,000 deals): the search makes up for most of the weaker network. The table
+above has not been re-measured with E4, C1 or L1.
 
 Two things to read from this:
 - The network alone beats the app's bot clearly, and it answers instantly (one forward pass of
@@ -76,20 +82,26 @@ network). "Normale" is the tested setting; the others are not measured yet.
 With a network trained with call words (`--calls`), the bots say busso, volo or striscio when they
 lead, always truthfully, and read everyone's words, yours too; the word shows on the led card.
 "Parole" in the same panel sets how often each bot speaks, with a bias on "no call" (no
-retraining): "Tante" is the network as trained (68% of leads), "Normali" (default, 34%) plays just
-as strongly, "Poche" (14%) keeps only its most confident words and loses about 0.015 points per
-hand. The terminal game (`becaccino.play`) has the same words and levels (`--words many | normal | few`).
+retraining). With L1: "Tante" is the network as trained (71% of leads), "Normali" (default, 42%)
+and "Poche" (22%, only its most confident words) play as strongly within the measure (−0.005 and
+−0.007 ± 0.011 points per hand). The terminal game (`becaccino.play`) has the same words and levels (`--words many | normal | few`).
 The bots take your volo and striscio as true: a false one misleads them, and the search falls back
 to the network's card when no deal fits what was said.
 
 The server receives only what the bot to move can see (its hand, the briscola, who chose it, the
-cards and words played this hand). The weights for the browser (`web/becaccino-rl.bin`, about 4.5 MB) are not
+cards and words played this hand). The weights for the browser (`web/becaccino-rl.bin`, about 2.3 MB) are not
 versioned: export them from a trained checkpoint, and verify them against the Python network:
 
 ```bash
-python scripts/export_web.py runs/c1_calls/ckpt_03200.pt
-python scripts/check_web_export.py runs/c1_calls/ckpt_03200.pt 300   # browser code vs Python, card by card (and call by call)
+python scripts/export_web.py runs/l1_long/ckpt_07200.pt
+python scripts/check_web_export.py runs/l1_long/ckpt_07200.pt 300   # browser code vs Python, card by card (and call by call)
 ```
+
+The export stores the weights as int8 with one scale per row, half the size of float16 with no
+measurable change in play (EXPERIMENTS Q1); about 1% of the cards and calls differ from the
+full-precision network, all of them choices the rounding tips one way or the other.
+`--fp16` writes the older float16 file (`export_web.py <ckpt> <out> --fp16`), which the browser
+also reads.
 
 ## Setup
 
@@ -106,7 +118,7 @@ npm install   # web UI, and the bridge to the app's TypeScript bot and engine
 
 The commands below assume the environment is active.
 
-Trained weights are not versioned. To play, put the network at `runs/c1_calls/ckpt_03200.pt` (the
+Trained weights are not versioned. To play, put the network at `runs/l1_long/ckpt_07200.pt` (the
 UI's default; `RL_CKPT` picks another checkpoint) and its browser export in `web/becaccino-rl.bin`
 (or rebuild it with `scripts/export_web.py`).
 

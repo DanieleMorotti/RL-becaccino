@@ -493,3 +493,55 @@ The forward time with read features includes computing them from the observation
 - **Final** (iteration 1200): vs C1 +0.054 / +0.048 / +0.052 / +0.058 over the four sets of 8,000 deals (seeds 4242-4245); vs heuristic +2.13 (C1 +2.12, seed 777).
 
 **Conclusion:** the gain is small but clear and grows steadily as the learning rate comes down: the network is still limited by the hands it has played, not by its size. The rate is falling (E4 gained +0.15 from three times E1's hands; here +37% more hands give +0.05), but it has not stopped. The probe cannot say how much of the gain comes from the new hands and how much from running the learning rate down a second time; either way, more training at this size still pays. The heuristic no longer separates these networks (+2.12 against +2.13): head-to-head play is the measure from here on.
+
+### L1 — C1's recipe from scratch with twice the hands (`runs/l1_long`) — +0.13 over C1, +0.09 over P1
+
+**Question:** P1 showed that more training still helps, but could not separate the new hands from the second learning-rate cycle. Does a single run with twice the hands do better than C1 and than C1 continued?
+
+- **Set-up:** C1 exactly (same seed, network, calls block, schedule shape), with 7200 iterations instead of 3600, so the learning rate and entropy weight fall over twice as long. 59 M hands, about 12 hours of training.
+- **Command:** `python -m becaccino.train --run l1_long --iters 7200 --calls --eval-vs runs/c1_calls/ckpt_03200.pt --eval-every 50 --save-every 200` (stopped at 2400 and continued with `--resume runs/l1_long/latest.pt`).
+
+| Iteration | 1200 | 2400 | 3600 | 4800 | 6000 | 7200 |
+|---|---|---|---|---|---|---|
+| vs C1, training check (4000 fixed deals) | −0.23 | −0.08 | −0.02 | +0.06 | +0.13 | +0.12 |
+| Hidden-hand error (belief) | 0.856 | 0.849 | 0.834 | 0.831 | 0.826 | 0.823 |
+
+- **Final** (iteration 7200, 4 × 8000 duplicate deals, seeds 4242-4245): vs C1 **+0.126 ± 0.015** (+0.123 / +0.109 / +0.140 / +0.132); vs P1 **+0.087 ± 0.015** (+0.072 / +0.084 / +0.107 / +0.083). Vs heuristic +2.11 (C1 +2.12, P1 +2.13, seed 777).
+
+**Conclusion:** twice the hands in one run is clearly worth it: +0.13 over C1, more than twice P1's +0.05, and +0.09 over P1, which had seen 36 M hands against L1's 59 M. With the same hands as C1 (iteration 3200) L1 was still behind, because its learning rate was still high; the gain came in the second half as the rate fell. The network is still limited by training, not by its size, and it reads the hidden hands better than any earlier network. The heuristic does not separate these networks. L1 is the new strongest network and the reference for the next comparisons.
+
+### S4 — Search with the stronger network: L1 + search against C1 + search — +0.03, within noise
+
+**Question:** without search L1 beats C1 by +0.126 ± 0.015. Does the gap survive when both play with the search?
+
+- **Command:** `python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt:search:k=128,pool=2048 --y runs/c1_calls/ckpt_03200.pt:search:k=128,pool=2048 --chunk 50`, S1 settings, the same two halves and seeds as S3 (GPU and CPU side by side), combined by deal count.
+
+| Part | Deals | L1 + search vs C1 + search |
+|---|---|---|
+| GPU | 1350 | +0.02 ± 0.08 |
+| CPU | 650 | +0.04 ± 0.11 |
+| **All** | **2000** | **+0.03 ± 0.065** |
+
+| | L1 + search | C1 + search |
+|---|---|---|
+| Network's card changed | 7.4% | 7.6% |
+| Effective deals of the 128 | 54 | 57 |
+| Dead-end deals | 4.2% | 4.2% |
+
+**Conclusion:** the search absorbs most of the gap between the networks again (S2, S3): +0.126 without search becomes +0.03 with it, within noise at 2000 deals. Both searches change the network's card equally often and keep about as many useful deals. Dead-end deals rise to 4.2% for both (C1 had 1.3% in S3, where the opponents never spoke): with both teams calling, more sampled deals break a call. The stronger network pays off fully where the bot plays without search (the browser), and only a little under the search; making the search itself better (more deals, deeper play-outs) is the lever for the search bot.
+
+### Q1 — Smaller weights for the browser: L1 with float16, int8 and 4-bit weights (`runs/l1_long/quant_test.py`) — int8 plays the same at half the size
+
+**Question:** the browser file is 4.6 MB (float16). Can it be smaller without the bot playing worse?
+
+- **Set-up:** each variant rounds L1's weights as the file would store them and plays L1 at full precision on 4 × 8000 duplicate deals (seeds 4242-4245), then the heuristic (seed 777). int8: one float16 scale per output row of every matrix; 4-bit: one float16 scale per 32 weights; vectors (biases, norms) stay float16 in both.
+
+| Weights | File | vs full precision | vs heuristic |
+|---|---|---|---|
+| float16 (current file) | 4.62 MB | +0.000 ± 0.001 | +2.113 |
+| **int8, scale per row** | **2.32 MB** | **−0.001 ± 0.004** | **+2.113** |
+| 4-bit, scale per 32 | 1.31 MB | −0.025 ± 0.011 | +2.099 |
+
+(Full precision vs heuristic +2.111.)
+
+**Conclusion:** int8 halves the file with no measurable change in play (the margin is within ±0.004, all four sets within ±0.007). 4 bits cost a small but clear 0.025 points per hand. int8 is the format for a public demo.

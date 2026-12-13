@@ -108,6 +108,8 @@ interface TensorInfo {
   shape: number[];
   offset: number;
   length: number;
+  dtype?: "f16" | "i8"; // BRL2 only
+  scaleOffset?: number; // BRL2 int8 matrices: byte offset of the per-row float16 scales
 }
 
 function halfToFloat(h: number) {
@@ -145,7 +147,7 @@ export class RlModel {
   constructor(buffer: ArrayBuffer) {
     const view = new DataView(buffer);
     const magic = String.fromCharCode(...new Uint8Array(buffer, 0, 4));
-    if (magic !== "BRL1") {
+    if (magic !== "BRL1" && magic !== "BRL2") {
       throw new Error("File del modello RL non valido.");
     }
     const headerLength = view.getUint32(4, true);
@@ -157,8 +159,23 @@ export class RlModel {
     const dataStart = 8 + headerLength;
     for (const info of header.tensors as TensorInfo[]) {
       const values = new Float32Array(info.length);
-      for (let i = 0; i < info.length; i += 1) {
-        values[i] = halfToFloat(view.getUint16(dataStart + 2 * (info.offset + i), true));
+      if (magic === "BRL1") {
+        // float16 everywhere, offsets counted in float16 values
+        for (let i = 0; i < info.length; i += 1) {
+          values[i] = halfToFloat(view.getUint16(dataStart + 2 * (info.offset + i), true));
+        }
+      } else if (info.dtype === "i8") {
+        // int8 matrix, one float16 scale per output row; offsets in bytes
+        const cols = info.length / info.shape[0];
+        const q = new Int8Array(buffer, dataStart + info.offset, info.length);
+        for (let r = 0; r < info.shape[0]; r += 1) {
+          const scale = halfToFloat(view.getUint16(dataStart + (info.scaleOffset ?? 0) + 2 * r, true));
+          for (let c = 0; c < cols; c += 1) values[r * cols + c] = q[r * cols + c] * scale;
+        }
+      } else {
+        for (let i = 0; i < info.length; i += 1) {
+          values[i] = halfToFloat(view.getUint16(dataStart + info.offset + 2 * i, true));
+        }
       }
       this.tensors.set(info.name, values);
     }
@@ -269,7 +286,7 @@ export class RlModel {
 
 let modelPromise: Promise<RlModel> | null = null;
 
-/** Downloads the weights once (about 4 MB) and keeps the model in memory. */
+/** Downloads the weights once (about 2.3 MB in int8) and keeps the model in memory. */
 export function loadRlModel(url: string): Promise<RlModel> {
   if (!modelPromise) {
     modelPromise = fetch(url)

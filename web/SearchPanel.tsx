@@ -26,7 +26,7 @@ const HELP: Record<"k" | "pool" | "z", string> = {
 };
 
 const CALLS_HELP =
-  "Quanto spesso il bot dice una parola quando apre (busso, volo, striscio; sempre vere). Tante: come ha imparato a giocare, circa 2 aperture su 3. Normali: circa 1 su 3, stessa forza misurata. Poche: circa 1 su 7, solo le parole di cui e' piu' sicuro; appena meno forte (-0,015 punti a mano).";
+  "Quanto spesso il bot dice una parola quando apre (busso, volo, striscio; sempre vere). Tante: come ha imparato a giocare, circa 7 aperture su 10. Normali: circa 2 su 5. Poche: circa 1 su 5, solo le parole di cui e' piu' sicuro. Stessa forza misurata nei tre casi.";
 
 function Slider(props: {
   label: string;
