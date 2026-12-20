@@ -545,3 +545,65 @@ The forward time with read features includes computing them from the observation
 (Full precision vs heuristic +2.111.)
 
 **Conclusion:** int8 halves the file with no measurable change in play (the margin is within ±0.004, all four sets within ±0.007). 4 bits cost a small but clear 0.025 points per hand. int8 is the format for a public demo.
+
+### L1b — Is the last checkpoint the best? L1's previous four checkpoints against its last (`runs/l1_long/late_ckpts.py`) — yes, by a little
+
+**Question:** self-play sees new hands at every iteration, so there is no fixed set to overfit, but a network could drift into play that only works against itself. Is L1 at iteration 7200 better than its earlier checkpoints?
+
+| Checkpoint | vs 7200 (4 × 8000) | vs C1 (4 × 8000) |
+|---|---|---|
+| 6400 | −0.015 ± 0.013 | +0.118 ± 0.015 |
+| 6600 | −0.023 ± 0.012 | +0.117 ± 0.015 |
+| 6800 | −0.007 ± 0.012 | +0.124 ± 0.015 |
+| 7000 | −0.003 ± 0.012 | +0.118 ± 0.015 |
+| **7200** | — | **+0.126 ± 0.015** |
+
+**Conclusion:** no checkpoint beats the last one: 6400 and 6600 are 0.015-0.023 behind, 6800 and 7000 level within noise, so the network was still improving slowly as the learning rate reached its minimum and did not degrade. Against an outside network (C1) all five are level (+0.117 to +0.126): differences of 0.01-0.02 show only head to head, where the paired deals cancel more of the noise. Taking the last checkpoint is right for this schedule; the check is kept as the last step of every run.
+
+### L2 — L1's recipe with a network twice as wide (`runs/l2_wide`) — +0.03 over L1, size is not the bottleneck
+
+**Question:** L1 is still limited by training, not by its size (P1, L1). Does a larger network on the same schedule play clearly better, and is it worth using as a teacher for the browser-size network?
+
+- **Set-up:** L1 exactly (seed, calls, schedule over 7200 iterations, hands per iteration), with 1024 units per layer instead of 512 for the policy and the critic: 7.9 M policy parameters against 2.4 M (3.3×), 2.8× the training time per iteration (about 24 s). Stopped at iteration 6600 of 7200, with the learning rate already at 3.5e-5 against a final 3e-5; the last 800 iterations of L1 were worth about +0.015 (L1b).
+- **Command:** `python -m becaccino.train --run l2_wide --width 1024 --iters 7200 --calls --eval-vs runs/l1_long/ckpt_07200.pt --eval-every 50 --save-every 200`, stopped and continued several times with `--resume runs/l2_wide/latest.pt` (exact). The training loop now returns the memory cache of the device to the system at every iteration: the batch size varies, and at this width the cache grew until the run stopped out of memory (results unchanged).
+- **Same stage of training** (`runs/l2_wide/same_iter.py`): L2 against L1 at the same iteration, 4 × 8000 duplicate deals (seeds 4242-4245).
+
+| Iteration | 1200 | 2400 | 3600 | 4800 | 6000 | 6600 |
+|---|---|---|---|---|---|---|
+| L2 vs L1 at the same iteration | +0.048 ± 0.016 | +0.037 ± 0.016 | +0.028 ± 0.015 | +0.041 ± 0.015 | +0.045 ± 0.014 | — |
+| vs final L1, training check (4000 fixed deals) | −0.32 | −0.21 | −0.14 | −0.06 | +0.00 | −0.00 |
+| Hidden-hand error (belief), L2 / L1 | 0.845 / 0.856 | 0.837 / 0.849 | 0.829 / 0.834 | 0.826 / 0.831 | 0.822 / 0.826 | 0.820 / 0.824 |
+
+- **Final** (iteration 6600, `runs/l2_wide/final_eval.py`, 4 × 8000 duplicate deals, seeds 4242-4245): vs L1 **+0.030 ± 0.015** (+0.016 / +0.022 / +0.030 / +0.052); vs C1 **+0.137 ± 0.015** (L1: +0.126). Vs heuristic +2.13 (L1 +2.11, seed 777).
+
+**Conclusion:** the wider network is better, but only a little: a steady +0.04 per hand at every stage of training, and +0.03 against the finished L1, for three times the parameters and nearly three times the computing time. The gap did not grow as the learning rate fell, so size buys a constant small edge, not a higher ceiling that more training would reach. It also reads the hidden hands slightly better (0.820 against 0.824 at the same iteration), which turns into few points, as in E2. For comparison, twice the hands at the same size gave +0.13 (L1 over C1). Network size is not what limits the agent. Not adopted: L1 stays the default (the int8 browser file would grow from 2.3 to about 8 MB, and each move would cost three times as much). Distilling L2 into the browser-size network is dropped: the teacher is only 0.03 stronger than the student.
+
+### S5 — Forte against Normale: the two search presets of the app, both on L1 — +0.03, within noise
+
+**Question:** the app's Forte preset looks at three times as many deals as Normale (384 of 6144 against 128 of 2048, both z = 2), so each move takes about three times as long. Is it stronger?
+
+- **Command:** `python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt:search:k=384,pool=6144 --y runs/l1_long/ckpt_07200.pt:search:k=128,pool=2048 --chunk 50`, the same two halves and seeds as S3 and S4, combined by deal count. Stopped early by a rule fixed in advance: look at about 400 deals and go on only if Forte is ahead by more than the error.
+
+| Part | Deals | Forte vs Normale |
+|---|---|---|
+| GPU | 300 | +0.06 ± 0.13 |
+| CPU | 100 | −0.05 ± 0.22 |
+| **All** | **400** | **+0.03 ± 0.11** |
+
+**Conclusion:** no visible gain: +0.03 per hand, with the error allowing at most about +0.15. Search on top of the network is worth +0.74 (S1), so whatever Forte adds is small next to that. More deals make each card's estimate less noisy, but the look-ahead is still one move played out by the same network, and that is what limits the search, not the number of deals. Forte costs three times as much per move for no measurable gain; Normale is the setting worth using.
+
+### S6 — L1 and L1 + search against the app's MCTS bot — +1.8 alone, the search does not help here
+
+**Question:** the MCTS bot (`ts:500`) was last measured against E1 (+1.28 alone, +1.30 with search, S1). How does L1, the default network, do against it, with and without the search?
+
+- **Commands:** `python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt --y ts:500 --deals 300 --seed 777 --chunk 60` (E1's deals); the same with `--deals 200 --chunk 50`, and with `runs/l1_long/ckpt_07200.pt:search:k=128,pool=2048` as X (S1's deals, default search).
+
+| X vs `ts:500` | Margin per hand | Matches to 31 | Deals |
+|---|---|---|---|
+| L1 (E1 on the same deals: +1.28 ± 0.21, 72%) | **+1.77 ± 0.21** | 82% | 300 |
+| L1 | +1.55 ± 0.28 | 77% | 200 |
+| L1 + search (same 200 deals) | +1.22 ± 0.25 | 72% | 200 |
+
+Search statistics: network's card changed in 9.2% of decisions (7.4% against C1 + search in S4), 38 effective deals of the 128 (54 in S4), 1.6% dead-end deals.
+
+**Conclusion:** L1 alone beats the MCTS bot by about 1.8 points per hand and wins about four matches in five, half a point more than E1 on the same deals: the self-play gains since E1 carry over to an outside opponent. The search scores 0.33 less than the network alone on the same deals. That is within the noise of 200 deals, but it points the same way as S1: against a player whose habits differ from the network's, the search's inference from the others' cards misleads it (fewer deals keep a real weight, and it overrides the network more often). Against players other than the network, such as the MCTS bot and probably people, the network alone is at least as strong as the search.
