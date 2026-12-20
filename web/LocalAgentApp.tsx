@@ -1,15 +1,11 @@
-// The repo's local game against bots (src/local/LocalBotLabApp.tsx), with the bots driven by the
-// trained network instead of the MCTS bot. Screens, engine and assets are imported from app/src/.
-// Bots: network + search from the local Python server (default; falls back to the network if the
-// server is not running), ?bot=rl for the network alone in the browser, ?bot=mcts for the original
-// bot. A network trained with calls says words when leading (how often: per bot, in the Bot panel)
-// and reads everyone's words, the player's too.
+// The repo's local game against bots (src/local/LocalBotLabApp.tsx), with the trained network as a
+// bot. Screens, engine and assets are imported from app/src/. Each bot has a level, set from the Info
+// menu: Facile = the app's MCTS bot, Normale (default) = the network, running in the browser. A
+// network trained with calls says words when leading and reads everyone's words, the player's too.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
-import { BotDecision, BotSettings, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
+import { BotDecision, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
 import { RlModel, chooseRlBotAction, loadRlModel } from "./rlBot";
-import { BotSearchSettings, PRESETS, callBias, chooseSearchBotAction, searchServerInfo } from "./searchBot";
-import SearchPanel from "./SearchPanel";
 import {
   LocalMatchSnapshot,
   chooseBriscola,
@@ -21,15 +17,17 @@ import {
   startNextHand,
 } from "../app/src/lib/becaccinoEngine";
 import { SUITS } from "../app/src/lib/gameLogic";
-import LocalGameScreen from "../app/src/local/LocalGameScreen";
+import LocalGameScreen, { BotLevel } from "../app/src/local/LocalGameScreen";
 import LocalSetupScreen from "../app/src/local/LocalSetupScreen";
 import modelUrl from "./becaccino-rl.bin?url";
 
 const LOCAL_MATCH_STORAGE_KEY = "becaccino:local-bot-match";
 const LOCAL_AUTO_BOTS_STORAGE_KEY = "becaccino:local-bot-auto";
-const SEARCH_SETTINGS_STORAGE_KEY = "becaccino:rl-search-settings";
+const BOT_LEVELS_STORAGE_KEY = "becaccino:bot-levels";
 
-type BotKind = "search" | "rl" | "mcts";
+/** Bias on the network's "no call" logit: about 2 leads in 5 with a word instead of 7 in 10, with
+ * no measurable change in strength (EXPERIMENTS A1). */
+const CALL_BIAS = 2;
 
 function isBotTurn(match: LocalMatchSnapshot) {
   const currentPlayerId = getCurrentPlayerId(match);
@@ -70,84 +68,40 @@ export default function LocalBotLabApp() {
   const [match, setMatch] = useState<LocalMatchSnapshot | null>(() => loadStoredMatch());
   const [autoBots, setAutoBots] = useState(() => loadStoredAutoBots());
   const [lastBotDecision, setLastBotDecision] = useState<BotDecision | null>(null);
-  const [botSettings, setBotSettings] = useState<BotSettings>(() => {
+  const [botLevels, setBotLevels] = useState<Record<string, BotLevel>>(() => {
     try {
-      const raw = localStorage.getItem("becaccino:bot-settings");
-      if (!raw) return DEFAULT_BOT_SETTINGS;
-      return { ...DEFAULT_BOT_SETTINGS, ...JSON.parse(raw) };
-    } catch {
-      return DEFAULT_BOT_SETTINGS;
-    }
-  });
-
-  const [botKind, setBotKind] = useState<BotKind>(() => {
-    const requested = new URLSearchParams(window.location.search).get("bot");
-    return requested === "mcts" || requested === "rl" ? requested : "search";
-  });
-  const [rlModel, setRlModel] = useState<RlModel | null>(null);
-  const [searchReady, setSearchReady] = useState(false);
-  const [serverCalls, setServerCalls] = useState(false); // the server's network says words
-  const [searchSettings, setSearchSettings] = useState<Record<string, BotSearchSettings>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(SEARCH_SETTINGS_STORAGE_KEY) ?? "{}");
+      return JSON.parse(localStorage.getItem(BOT_LEVELS_STORAGE_KEY) ?? "{}");
     } catch {
       return {};
     }
   });
   useEffect(() => {
-    localStorage.setItem(SEARCH_SETTINGS_STORAGE_KEY, JSON.stringify(searchSettings));
-  }, [searchSettings]);
-  const searchBusy = useRef(false);
+    localStorage.setItem(BOT_LEVELS_STORAGE_KEY, JSON.stringify(botLevels));
+  }, [botLevels]);
+  const [rlModel, setRlModel] = useState<RlModel | null>(null);
+  const [rlFailed, setRlFailed] = useState(false); // weights missing or unreadable: every bot plays Facile
 
   useEffect(() => {
-    if (botKind !== "search" || searchReady) return;
-    let cancelled = false;
-    searchServerInfo().then((info) => {
-      if (cancelled) return;
-      if (info) {
-        setSearchReady(true);
-        setServerCalls(info.calls);
-        toast.success(`Bot: ${info.agent}`);
-      } else {
-        toast.error("Server di ricerca non attivo (python -m becaccino.serve): uso la rete da sola.");
-        setBotKind("rl");
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [botKind, searchReady]);
-
-  useEffect(() => {
-    if (botKind !== "rl" || rlModel) return;
     let cancelled = false;
     loadRlModel(modelUrl)
       .then((model) => {
-        if (cancelled) return;
-        setRlModel(model);
-        toast.success(`Bot: rete neurale (RL)${model.calls ? ", con le parole" : ""}`);
+        if (!cancelled) setRlModel(model);
       })
       .catch((error) => {
         if (cancelled) return;
-        toast.error(
-          `${error instanceof Error ? error.message : "Modello RL non disponibile."} Uso il bot MCTS.`
-        );
-        setBotKind("mcts");
+        toast.error(`${error instanceof Error ? error.message : "Rete neurale non disponibile."} Tutti i bot giocano Facile.`);
+        setRlFailed(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [botKind, rlModel]);
+  }, []);
 
   const currentPlayer = useMemo(() => {
     if (!match) return null;
     const currentPlayerId = getCurrentPlayerId(match);
     return currentPlayerId ? getPlayer(match, currentPlayerId) : null;
   }, [match]);
-
-  useEffect(() => {
-    localStorage.setItem("becaccino:bot-settings", JSON.stringify(botSettings));
-  }, [botSettings]);
 
   useEffect(() => {
     if (match) {
@@ -207,11 +161,8 @@ export default function LocalBotLabApp() {
       return;
     }
 
-    if (botKind === "rl" && !rlModel) {
+    if (!rlModel && !rlFailed) {
       return; // weights still downloading: this effect runs again once they are ready
-    }
-    if (botKind === "search" && !searchReady) {
-      return; // server check pending: this effect runs again once it is done
     }
 
     const timer = window.setTimeout(() => {
@@ -219,7 +170,7 @@ export default function LocalBotLabApp() {
     }, match.room.phase === "choose_briscola" ? 700 : 900);
 
     return () => window.clearTimeout(timer);
-  }, [match, autoBots, botKind, rlModel, searchReady]);
+  }, [match, autoBots, rlModel, rlFailed, botLevels]);
 
   const runBotStep = async () => {
     await new Promise<void>((resolve) => {
@@ -227,48 +178,6 @@ export default function LocalBotLabApp() {
     });
 
     let decision: BotDecision | null = null;
-
-    if (botKind === "search") {
-      const snapshot = match;
-      const playerId = snapshot ? getCurrentPlayerId(snapshot) : null;
-      if (!snapshot || !playerId || !getPlayer(snapshot, playerId)?.isBot || searchBusy.current) return;
-      if (snapshot.room.status === "ended" || !["choose_briscola", "playing"].includes(snapshot.room.phase)) return;
-      searchBusy.current = true;
-      try {
-        decision = await chooseSearchBotAction(snapshot, playerId, searchSettings[playerId] ?? PRESETS.Normale);
-      } catch (error) {
-        toast.error(`${error instanceof Error ? error.message : "Server di ricerca non raggiungibile."} Uso la rete da sola.`);
-        setBotKind("rl");
-        return;
-      } finally {
-        searchBusy.current = false;
-      }
-      const chosen: BotDecision = decision;
-      const room = snapshot.room;
-      setMatch((current) => {
-        // apply only if nothing moved while the server was thinking
-        if (
-          !current ||
-          current.room.phase !== room.phase ||
-          current.room.handNumber !== room.handNumber ||
-          current.room.turnIndex !== room.turnIndex ||
-          current.room.table.length !== room.table.length ||
-          current.room.history.length !== room.history.length
-        ) {
-          return current;
-        }
-        try {
-          return chosen.kind === "choose_briscola"
-            ? chooseBriscola(current, playerId, chosen.action)
-            : playCard(current, playerId, chosen.action, chosen.callWord);
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : "Errore durante il turno del bot.");
-          return current;
-        }
-      });
-      setLastBotDecision(chosen);
-      return;
-    }
 
     setMatch((current) => {
       if (!current) return current;
@@ -281,15 +190,11 @@ export default function LocalBotLabApp() {
         return current;
       }
 
-      if (botKind === "rl" && !rlModel) {
-        return current;
-      }
-
       try {
         decision =
-          botKind === "rl" && rlModel
-            ? chooseRlBotAction(rlModel, current, player.id, callBias(searchSettings[player.id]))
-            : chooseBotAction(current, player.id, botSettings);
+          rlModel && (botLevels[player.id] ?? "normale") === "normale"
+            ? chooseRlBotAction(rlModel, current, player.id, CALL_BIAS)
+            : chooseBotAction(current, player.id, DEFAULT_BOT_SETTINGS);
         if (decision.kind === "choose_briscola") {
           return chooseBriscola(current, player.id, decision.action);
         }
@@ -332,21 +237,12 @@ export default function LocalBotLabApp() {
   return (
     <>
       <Toaster position="top-center" richColors />
-      {match && ((botKind === "search" && searchReady) || (botKind === "rl" && rlModel)) ? (
-        <SearchPanel
-          bots={match.players.filter((player) => player.isBot)}
-          humanTeam={match.room.teamByPlayer[match.currentUser.uid]}
-          canSearch={botKind === "search"}
-          calls={botKind === "search" ? serverCalls : Boolean(rlModel?.calls)}
-          settings={searchSettings}
-          onChange={(botId, settings) => setSearchSettings((current) => ({ ...current, [botId]: settings }))}
-        />
-      ) : null}
       {match ? (
         <LocalGameScreen
           match={match}
           autoBots={autoBots}
-          botSettings={botSettings}
+          botLevels={botLevels}
+          networkAvailable={!rlFailed}
           currentPlayer={currentPlayer}
           lastBotDecision={lastBotDecision}
           onExit={() => {
@@ -363,8 +259,7 @@ export default function LocalBotLabApp() {
           onPlayCard={handleHumanPlayCard}
           onChooseBriscola={handleHumanChooseBriscola}
           onRunBotStep={runBotStep}
-          onBotSettingsChange={setBotSettings}
-          onResetBotSettings={() => setBotSettings(DEFAULT_BOT_SETTINGS)}
+          onBotLevelChange={(botId, level) => setBotLevels((current) => ({ ...current, [botId]: level }))}
           onToggleAutoBots={setAutoBots}
         />
       ) : (

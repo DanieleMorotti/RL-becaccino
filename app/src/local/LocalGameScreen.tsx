@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
-  BrainCircuit,
   ChevronDown,
   ChevronUp,
-  Eye,
-  EyeOff,
   Loader2,
   LogOut,
   Play,
@@ -13,13 +10,12 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { BotDecision, BotSettings } from "../lib/bot/becaccinoBot";
+import { BotDecision } from "../lib/bot/becaccinoBot";
 import {
   LocalMatchSnapshot,
   LocalPlayer,
   getCurrentPlayerId,
   getPlayer,
-  getVisibleHands,
   getWinningEntry,
 } from "../lib/becaccinoEngine";
 import {
@@ -34,18 +30,25 @@ import { cn } from "../lib/utils";
 
 const CALL_WORDS = ["Busso", "Volo", "Striscio"];
 
+/** How a bot plays: "facile" = the app's MCTS bot, "normale" = the trained network. */
+export type BotLevel = "facile" | "normale";
+const BOT_LEVELS: { level: BotLevel; label: string; help: string }[] = [
+  { level: "facile", label: "Facile", help: "Il bot MCTS dell'app." },
+  { level: "normale", label: "Normale", help: "La rete neurale allenata giocando contro se stessa." },
+];
+
 interface LocalGameScreenProps {
   match: LocalMatchSnapshot;
   autoBots: boolean;
-  botSettings: BotSettings;
+  botLevels: Record<string, BotLevel>;
+  networkAvailable: boolean; // false: the network could not be loaded, every bot plays Facile
   currentPlayer: LocalPlayer | null;
   lastBotDecision: BotDecision | null;
   onExit: () => void;
   onNewMatch: () => void;
   onPlayCard: (card: string, callWord?: string | null) => void;
   onChooseBriscola: (suit: string) => void;
-  onBotSettingsChange: (settings: BotSettings) => void;
-  onResetBotSettings: () => void;
+  onBotLevelChange: (botId: string, level: BotLevel) => void;
   onRunBotStep: () => void | Promise<void>;
   onToggleAutoBots: (value: boolean) => void;
 }
@@ -53,15 +56,15 @@ interface LocalGameScreenProps {
 export default function LocalGameScreen({
   match,
   autoBots,
-  botSettings,
+  botLevels,
+  networkAvailable,
   currentPlayer,
   lastBotDecision,
   onExit,
   onNewMatch,
   onPlayCard,
   onChooseBriscola,
-  onBotSettingsChange,
-  onResetBotSettings,
+  onBotLevelChange,
   onRunBotStep,
   onToggleAutoBots,
 }: LocalGameScreenProps) {
@@ -69,7 +72,6 @@ export default function LocalGameScreen({
   const [selectedCardToPlay, setSelectedCardToPlay] = useState<string | null>(null);
   const [selectedCallWord, setSelectedCallWord] = useState<string | null>(null);
   const [isCallMenuOpen, setIsCallMenuOpen] = useState(false);
-  const [showDebugPanel, setShowDebugPanel] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   const [isScoresOpen, setIsScoresOpen] = useState(false);
   const [isInfoOpen, setIsInfoOpen] = useState(false);
@@ -91,9 +93,6 @@ export default function LocalGameScreen({
   useEffect(() => {
     const handleResize = () => {
       setIsHandOpen(window.innerWidth >= 900);
-      if (window.innerWidth < 900) {
-        setShowDebugPanel(false);
-      }
     };
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
@@ -142,7 +141,6 @@ export default function LocalGameScreen({
     });
   }, [me?.hand]);
 
-  const visibleHands = getVisibleHands(match);
 
   const isCardPlayable = (card: string) => {
     if (phase !== "playing" || !isMyTurn || !room.briscolaSuit) return false;
@@ -166,24 +164,12 @@ export default function LocalGameScreen({
   const currentWinningPlayerId = room.briscolaSuit
     ? getWinningEntry(room.table, room.briscolaSuit)?.playerId ?? null
     : null;
-  const isOverlayOpen = showDebugPanel || showSettingsPanel;
-
-  const toggleHandsModal = () => {
-    setShowSettingsPanel(false);
-    setIsInfoOpen(false);
-    setIsScoresOpen(false);
-    setShowDebugPanel((value) => !value);
-  };
+  const isOverlayOpen = showSettingsPanel;
 
   const toggleSettingsModal = () => {
-    setShowDebugPanel(false);
     setIsInfoOpen(false);
     setIsScoresOpen(false);
     setShowSettingsPanel((value) => !value);
-  };
-
-  const updateSetting = <K extends keyof BotSettings>(key: K, value: BotSettings[K]) => {
-    onBotSettingsChange({ ...botSettings, [key]: value });
   };
 
   const handleManualBotStep = async () => {
@@ -200,36 +186,6 @@ export default function LocalGameScreen({
       manualBotStepLockRef.current = false;
       setManualBotStepPending(false);
     }
-  };
-
-  const renderRangeControl = (
-    key: keyof BotSettings,
-    label: string,
-    min: number,
-    max: number,
-    step: number,
-    format?: (value: number) => string
-  ) => {
-    const value = Number(botSettings[key]);
-    return (
-      <label className="flex flex-col gap-1.5 rounded-2xl border border-white/10 bg-white/5 p-3">
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-sm font-medium text-white">{label}</span>
-          <span className="text-xs font-semibold text-emerald-300">
-            {format ? format(value) : value}
-          </span>
-        </div>
-        <input
-          type="range"
-          min={min}
-          max={max}
-          step={step}
-          value={value}
-          onChange={(event) => updateSetting(key, Number(event.target.value))}
-          className="accent-amber-400"
-        />
-      </label>
-    );
   };
 
   const renderSeat = (position: "bottom" | "left" | "top" | "right", playerId: string) => {
@@ -285,7 +241,11 @@ export default function LocalGameScreen({
             />
           ) : null}
           {tableEntry?.callWord ? (
-            <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950 shadow-md">
+            <span className={cn(
+              // your own card sits just above the hand's tab, so its word goes on top of the card
+              "absolute left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950 shadow-md",
+              position === "bottom" ? "-top-2" : "-bottom-2"
+            )}>
               {tableEntry.callWord}
             </span>
           ) : null}
@@ -378,7 +338,9 @@ export default function LocalGameScreen({
                 <div className="text-sm font-bold text-white">Mano {room.handNumber}</div>
                 <div className="mt-1 text-xs text-emerald-200">
                   {room.briscolaSuit
-                    ? `Briscola: ${SUITS.find((suit) => suit.key === room.briscolaSuit)?.label}`
+                    ? `Briscola: ${SUITS.find((suit) => suit.key === room.briscolaSuit)?.label} (scelta da ${
+                        room.briscolaChooserId === match.currentUser.uid ? "te" : getPlayer(match, room.briscolaChooserId)?.name ?? "--"
+                      })`
                     : "Briscola non scelta"}
                   {" | "}
                   Turno: {currentPlayer?.name ?? "--"}
@@ -387,21 +349,12 @@ export default function LocalGameScreen({
 
               <div className="mt-3 grid grid-cols-1 gap-2 text-left">
                 <button
-                  onClick={toggleHandsModal}
-                  className="rounded-xl border border-white/10 bg-emerald-800/80 px-3 py-2 text-xs font-semibold text-emerald-100"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    {showDebugPanel ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    {showDebugPanel ? "Chiudi mani" : "Mostra mani"}
-                  </span>
-                </button>
-                <button
                   onClick={toggleSettingsModal}
                   className="rounded-xl border border-white/10 bg-emerald-800/80 px-3 py-2 text-xs font-semibold text-emerald-100"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <Settings2 className="h-4 w-4" />
-                    {showSettingsPanel ? "Chiudi settaggi" : "Settaggi bot"}
+                    {showSettingsPanel ? "Chiudi livello bot" : "Livello bot"}
                   </span>
                 </button>
                 <button
@@ -446,83 +399,59 @@ export default function LocalGameScreen({
       </div>
 
       <div className="relative flex h-full min-h-0 flex-col">
-      {showDebugPanel ? (
-          <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm p-3 sm:p-4" onClick={() => setShowDebugPanel(false)}>
-            <div
-              className="mx-auto mt-14 sm:mt-16 flex h-[calc(100%-3.5rem)] sm:h-[calc(100%-4rem)] max-h-[720px] w-full max-w-5xl flex-col overflow-hidden rounded-[28px] border border-white/10 bg-emerald-950/95 shadow-2xl"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-emerald-100">
-                  <BrainCircuit className="h-4 w-4 text-amber-300" />
-                  Mani visibili
-                </div>
-                <button
-                  onClick={() => setShowDebugPanel(false)}
-                  className="rounded-full border border-white/10 p-1.5 text-emerald-100 transition hover:bg-white/10"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="grid flex-1 gap-4 overflow-y-auto p-4 md:grid-cols-2">
-                {visibleHands.map((player) => (
-                  <div key={player.id} className="rounded-2xl border border-white/10 bg-white/5 p-3">
-                    <div className="mb-2 flex items-center justify-between text-sm font-semibold text-white">
-                      <span>{player.name}</span>
-                      <span className="text-xs text-emerald-300">{player.hand.length} carte</span>
-                    </div>
-                    <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
-                      {player.hand.map((card) => (
-                        <div key={`${player.id}-${card}`} className="aspect-[2/3] rounded-lg bg-white/10 p-0.5">
-                          <img src={cardImage(card)} alt={formatCard(card)} className="h-full w-full rounded-md object-contain" />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : null}
-
         {showSettingsPanel ? (
           <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm p-3 sm:p-4" onClick={() => setShowSettingsPanel(false)}>
             <div
-              className="mx-auto mt-14 sm:mt-16 flex h-[calc(100%-3.5rem)] sm:h-[calc(100%-4rem)] max-h-[720px] w-full max-w-5xl flex-col overflow-hidden rounded-[28px] border border-white/10 bg-emerald-950/95 shadow-2xl"
+              className="mx-auto mt-14 sm:mt-16 flex max-h-[calc(100%-3.5rem)] w-full max-w-md flex-col overflow-hidden rounded-[28px] border border-white/10 bg-emerald-950/95 shadow-2xl"
               onClick={(event) => event.stopPropagation()}
             >
               <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
                 <div className="flex items-center gap-2 text-sm font-semibold text-emerald-100">
                   <Settings2 className="h-4 w-4 text-amber-300" />
-                  Parametri bot
+                  Livello bot
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={onResetBotSettings}
-                    className="rounded-xl border border-white/10 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-white/10"
-                  >
-                    Reset
-                  </button>
-                  <button
+                <button
                     onClick={() => setShowSettingsPanel(false)}
                     className="rounded-full border border-white/10 p-1.5 text-emerald-100 transition hover:bg-white/10"
                   >
                     <X className="h-4 w-4" />
                   </button>
-                </div>
               </div>
 
-              <div className="grid flex-1 gap-3 overflow-y-auto p-4 md:grid-cols-2 xl:grid-cols-3">
-                {renderRangeControl("iterations", "Simulazioni MCTS", 80, 1200, 40)}
-                {renderRangeControl("maxDepth", "Profondita massima", 20, 80, 5)}
-                {renderRangeControl("explorationC", "Esplorazione", 0.6, 2.2, 0.1, (value) => value.toFixed(1))}
-                {renderRangeControl("rolloutCount", "Rollout per foglia", 1, 4, 1)}
-                {renderRangeControl("blendRolloutAndValue", "Peso value model", 0, 0.8, 0.05, (value) => value.toFixed(2))}
-                {renderRangeControl("briscolaLengthWeight", "Peso lunghezza briscola", 0.2, 1.8, 0.1, (value) => value.toFixed(1))}
-                {renderRangeControl("losingPointPenalty", "Penalita regalo punti", 1, 4, 0.1, (value) => value.toFixed(1))}
-                {renderRangeControl("riskyAcePenalty", "Penalita assi rischiosi", 0, 4, 0.1, (value) => value.toFixed(1))}
-                {renderRangeControl("winnerContinuationBonus", "Bonus continua seme", 0, 2, 0.1, (value) => value.toFixed(1))}
+              <div className="flex-1 space-y-3 overflow-y-auto p-4">
+                {match.players.filter((player) => player.isBot).map((player) => (
+                  <div key={player.id} className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/5 p-3">
+                    <span className="text-sm font-semibold text-white">
+                      {player.name}{" "}
+                      <span className="text-xs text-emerald-300">({player.team === me?.team ? "compagno" : "avversario"})</span>
+                    </span>
+                    <div className="flex gap-1">
+                      {BOT_LEVELS.map(({ level, label, help }) => {
+                        const disabled = level === "normale" && !networkAvailable;
+                        const active = (networkAvailable ? botLevels[player.id] ?? "normale" : "facile") === level;
+                        return (
+                          <button
+                            key={level}
+                            title={help}
+                            disabled={disabled}
+                            onClick={() => onBotLevelChange(player.id, level)}
+                            className={cn(
+                              "rounded-xl px-3 py-1.5 text-xs font-semibold transition",
+                              active ? "bg-amber-400 text-amber-950" : "border border-white/10 text-emerald-100 hover:bg-white/10",
+                              disabled && "opacity-40"
+                            )}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+                <p className="text-xs leading-snug text-emerald-200/80">
+                  Facile: il bot MCTS dell'app. Normale: la rete neurale, che batte il bot MCTS di circa 1,8 punti a mano.
+                  {networkAvailable ? "" : " La rete non e' disponibile: tutti i bot giocano Facile."}
+                </p>
               </div>
             </div>
           </div>
