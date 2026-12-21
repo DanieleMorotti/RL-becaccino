@@ -9,10 +9,11 @@
 You sit South; your partner (North) and both opponents (East, West) are the bot.
 Play goes South -> East -> North -> West.
 
-With a network trained with call words (the default, L1), whoever leads a trick may add a word:
-busso, volo (the last card of that suit) or striscio (another card of that suit below the ace is
-left). The bots say them truthfully and read everyone's, yours too, as true. `--words` sets how
-often the bots speak, as "Parole" in the web UI: many (as trained), normal, few.
+With a network trained with call words (the default, K2), whoever leads a trick may add a word:
+busso (I keep the 2 or 3 of that suit: play your highest card and lead the suit back), volo (the
+last card of that suit) or striscio (another card of that suit below the ace is left). The bots say
+them truthfully and read everyone's, yours too, as true. `--words` sets how often the bots speak:
+many (as trained), normal (as in the web UI), few.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ SEATS = ["You", "East", "North (partner)", "West"]
 SUIT_IT = ["Coppe", "Denari", "Bastoni", "Spade"]
 RANK_IT = ["4", "5", "6", "7", "Fante", "Cavallo", "Re", "Asso", "2", "3"]
 COINS_4 = 10
-WORD_BIAS = {"many": 0.0, "normal": 2.0, "few": 4.0}  # added to "no word": the web UI's tante / normali / poche
+WORD_BIAS = {"many": 0.0, "normal": 2.0, "few": 4.0}  # added to "no word": the web UI uses normal
 
 
 def name(real_id: int) -> str:
@@ -144,7 +145,7 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="runs/l1_long/ckpt_07200.pt")
+    p.add_argument("--ckpt", default="runs/k2b_busso/ckpt_01200.pt")
     p.add_argument("--search", action="store_true", help="add decision-time search (slower, stronger)")
     p.add_argument("--worlds", type=int, default=128)
     p.add_argument("--pool", type=int, default=2048)

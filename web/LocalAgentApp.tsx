@@ -25,8 +25,8 @@ const LOCAL_MATCH_STORAGE_KEY = "becaccino:local-bot-match";
 const LOCAL_AUTO_BOTS_STORAGE_KEY = "becaccino:local-bot-auto";
 const BOT_LEVELS_STORAGE_KEY = "becaccino:bot-levels";
 
-/** Bias on the network's "no call" logit: about 2 leads in 5 with a word instead of 7 in 10, with
- * no measurable change in strength (EXPERIMENTS A1). */
+/** Bias on the network's "no call" logit: about 1 lead in 4 with a word instead of 2 in 5; busso
+ * is still said in 4 of 5 of the hands that call for it (EXPERIMENTS K2). */
 const CALL_BIAS = 2;
 
 function isBotTurn(match: LocalMatchSnapshot) {

@@ -607,3 +607,59 @@ The forward time with read features includes computing them from the observation
 Search statistics: network's card changed in 9.2% of decisions (7.4% against C1 + search in S4), 38 effective deals of the 128 (54 in S4), 1.6% dead-end deals.
 
 **Conclusion:** L1 alone beats the MCTS bot by about 1.8 points per hand and wins about four matches in five, half a point more than E1 on the same deals: the self-play gains since E1 carry over to an outside opponent. The search scores 0.33 less than the network alone on the same deals. That is within the noise of 200 deals, but it points the same way as S1: against a player whose habits differ from the network's, the search's inference from the others' cards misleads it (fewer deals keep a real weight, and it overrides the network more often). Against players other than the network, such as the MCTS bot and probably people, the network alone is at least as strong as the search.
+
+### K1 — the busso habit: L1's recipe from scratch with a penalty for ignoring a busso — failed: the bots stop saying busso where it matters, so they never learn to answer it there; −0.04 against L1
+
+**Question:** L1 says busso on about 40% of its leads, but its partner plays its highest card of the suit 61% of the time after a busso and 60% after no word: the word has no shared meaning, so a person who says busso is not understood. Busso's meaning in the game: the partner plays its highest card of the suit, and if that wins the trick, leads the suit back while it can. Can the network learn that as a habit, not a rule, and at what cost?
+
+- **Change (one):** during training only, a team loses 0.5 hand points of reward each time a player does not answer its partner's busso (the highest card of the suit when it has the suit; leading the suit back after winning that trick while it still holds it). The game, its score and the legal moves are unchanged, so a bot can still ignore a busso when its cards make that worth more.
+- **Command:** `python -m becaccino.train --run k1_busso --iters 7200 --calls --busso 0.5 --eval-vs runs/l1_long/ckpt_07200.pt --eval-every 50 --save-every 200`, otherwise L1's recipe and size.
+- **Judge:** K1@7200 against L1@7200, 4 × 8000 duplicate deals (seeds 4242–4245), both against the heuristic (8000 deals, seed 777); `runs/busso_check/check.py` on both (8000 self-play hands, greedy).
+
+| | K1 | L1 |
+|---|---|---|
+| Against L1@7200 | **−0.038 ± 0.015** | — |
+| Against the heuristic | +2.15 | +2.11 |
+| Partner plays its highest card of the suit after busso / after no word | **99%** / 60% | 61% / 60% |
+| Partner leads the suit back after winning (training, last 200 iterations) | about 60% | 56% (self-play check) |
+| Leads with busso, trick 1 → trick 10 | 0% → 29% | about 40% at every trick |
+| Busso leads where the partner holds the suit | 484 of 6266 (8%) | 22124 of 33720 (66%) |
+
+**Second check, the one that matters** (`runs/busso_check/caller.py`): the textbook busso, said when leading a low card of a suit while keeping its ace, 2 or 3, in tricks 1–6. How often do the bots say it there, and is it answered when it is always said there, as a person would?
+
+| | K1 | L1 |
+|---|---|---|
+| Busso said in the textbook spots | 2% | 48% |
+| Caller keeps the ace, 2 or 3 of the suit | 13% | 27% |
+| Partner has none of the suit | 92% | 34% |
+| Textbook busso on trick 1: partner plays its highest card | 61% | 56% |
+| Textbook busso on tricks 2–6: partner plays its highest card | 67–70% | 62–64% |
+| Textbook busso on trick 1: partner holds the 2 or 3 and plays one of them | 73% | 73% |
+
+**Conclusion:** the convention was not learned, on either side. The 99% in the first table comes from the 484 bussos K1 says itself with the partner holding the suit; said early in the hand, a busso is answered hardly more often than by L1. The penalty was part of the team's reward, so it also punished the player who said busso, and nothing rewarded saying it with the right cards. Saying it less was the cheapest way out: busso fell to 3% of leads within 200 iterations, and the partner then had almost no early bussos to learn from. The price is 0.04 points per hand against L1. K1 is not adopted.
+
+### K2 — busso taught on both sides, starting from L1 — learned: said with the 2 or 3 and answered; −0.07 against L1
+
+**Question:** can the network learn busso as people use it? "I keep the 2 or 3 of this suit: win this trick with your highest card and lead the suit back, so that I win the next one too." K1 taught only the partner's side.
+
+- **Change from K1:** the habit covers both players (`BussoHabit` in `train.py`; K1 used an earlier form of `--busso`). The caller says busso when it leads a card below the ace and keeps the 2 or 3 of the suit, in tricks 1–6, and never without one of them. The partner plays its highest card of the suit when that would take the trick and, after winning, leads the suit back. A lapse costs 0.5 hand points on that player's own decision only, not in the team's return. In a quarter of the training hands every expected busso is said for the leader, so partners always have some to learn from.
+- **Command:** `python -m becaccino.train --run k2b_busso --init runs/l1_long/ckpt_07200.pt --iters 1200 --calls --busso 0.5 --busso-practice 0.25 --lr 1e-4 --lr-final 3e-5 --ent 0.01 --ent-final 0.003 --eval-vs runs/l1_long/ckpt_07200.pt --eval-every 50 --save-every 100` (3 hours).
+- **A first version was stopped at 200 iterations:** the cost of staying silent also fell on the card led, so the bots halved their low leads from suits with the 2 or 3 (15% to 7% of leads). The cost of a word is now counted against its average over the words for that card.
+
+| Tricks 1–6 | L1 | K2 |
+|---|---|---|
+| Busso said where expected | 43% | **83%** |
+| Busso said with the 2 or 3 kept (whole hand) | 15% | **100%** |
+| Partner's 2 or 3 would take the trick: plays it | 72% | **90%** |
+| Partner's ace would take the trick: plays it | 30% | **79%** |
+| Partner won: leads the suit back after busso / after silence | 58% / 48% | **82%** / 52% |
+| Low leads from a suit with the 2 or 3 | 15% | 13% |
+
+| Strength (4 × 8000 duplicate deals, seeds 4242–4245) | L1 | K2 |
+|---|---|---|
+| Against L1 | — | **−0.069 ± 0.015** |
+| Against the heuristic (8000 deals, seed 777) | +2.11 | +2.14 |
+| Partner of a strong player who says busso this way, against two L1 | −0.028 ± 0.010 | −0.071 ± 0.014 |
+| Partner of a plain player (the heuristic) who says busso this way, against two L1 | −1.255 ± 0.018 | −1.258 ± 0.018 |
+
+**Conclusion:** the convention is learned in 1200 iterations, on both sides, and stays a habit: about one busso in ten that the partner's 2 or 3 could win is still refused. It does not win points. K2 is 0.07 per hand behind L1, whose words are a private code tuned over 59 million hands, and as partner of a player who says busso this way it scores no better than L1. What it buys is a partner whose busso means what people mean by it and who answers theirs.

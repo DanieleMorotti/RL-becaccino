@@ -15,11 +15,13 @@ Every experiment, including the ones that failed, is logged with its command and
 ## Highlights
 
 - **No human games used.** One network plays all four seats and learns only from the hand points
-  it wins (PPO). It has seen 59 M hands.
+  it wins (PPO), plus a small nudge towards the usual meaning of *busso*. It has seen 69 M hands.
 - **Call words.** The bots say *busso*, *volo* and *striscio* when they lead and read everyone's
-  words, yours too. The words are always truthful.
-- **Strength.** It beats the original app's MCTS bot by **+1.8 points per hand** (out of 11),
-  winning about 82% of matches to 31. It beats a rule-based player by +2.1 points per hand.
+  words, yours too. *Busso* means what players mean by it: "I keep the 2 or 3 of this suit, win
+  this trick with your highest card and lead the suit back".
+- **Strength.** It beats a rule-based player by **+2.1 points per hand** (out of 11). L1, the network
+  it was trained from, beats the original app's MCTS bot by +1.8 points per hand and wins about 82%
+  of matches to 31; the default network is 0.07 behind L1 head to head.
 - **Card reading.** An extra network output guesses who holds every unseen card. The search uses
   these guesses to sample likely deals.
 
@@ -32,10 +34,11 @@ is 1.96 standard errors of the mean over the deals.
 
 | Match-up | Margin per hand | Deals |
 |---|---|---|
-| **L1** (default network) vs the app's MCTS bot, 500 simulations | **+1.77 ± 0.21** (82% of matches) | 300 |
+| **L1** vs the app's MCTS bot, 500 simulations | **+1.77 ± 0.21** (82% of matches) | 300 |
 | L1 vs the app's MCTS bot (E1 on the same deals: +1.28 ± 0.21, 72%) | +1.55 ± 0.28 (77% of matches) | 200 |
 | L1 + search vs the app's MCTS bot (same 200 deals) | +1.22 ± 0.25 (72% of matches) | 200 |
-| L1 vs rule-based heuristic | +2.11 | 8,000 |
+| K2 vs L1 (what the shared meaning of *busso* costs) | −0.069 ± 0.015 | 32,000 |
+| K2 vs rule-based heuristic (L1: +2.11) | +2.14 | 8,000 |
 | L1 vs C1 (same recipe, half the training hands) | +0.126 ± 0.015 | 32,000 |
 | L1 vs the same recipe with a network 3.3× larger | −0.030 ± 0.015 | 32,000 |
 | L1 + search vs C1 + search | +0.03 ± 0.065 | 2,000 |
@@ -66,7 +69,8 @@ The networks named in the log, in order:
 | E1 | the first recipe: 1,200 iterations, 9.8 M hands |
 | E4 | E1 with about three times the hands |
 | C1 | E4 trained with call words |
-| **L1** | C1 with twice the hands (59 M); the default everywhere |
+| L1 | C1 with twice the hands (59 M) |
+| **K2** | L1 with 10 M more hands that teach the usual meaning of *busso*; the default everywhere |
 
 ## Setup
 
@@ -83,12 +87,12 @@ npm install                       # web UI, and the bridge to the app's TypeScri
 The commands below assume the environment is active.
 
 **Weights.** Trained weights are not in the repository. Train a network (see [Training](#training))
-or place a checkpoint at `runs/l1_long/ckpt_07200.pt`, the default path of every tool. Then export
+or place a checkpoint at `runs/k2b_busso/ckpt_01200.pt`, the default path of every tool. Then export
 its browser file:
 
 ```bash
-python scripts/export_web.py runs/l1_long/ckpt_07200.pt            # writes web/becaccino-rl.bin (int8, ~2.3 MB)
-python scripts/check_web_export.py runs/l1_long/ckpt_07200.pt 300  # browser code vs Python, card by card
+python scripts/export_web.py runs/k2b_busso/ckpt_01200.pt            # writes web/becaccino-rl.bin (int8, ~2.3 MB)
+python scripts/check_web_export.py runs/k2b_busso/ckpt_01200.pt 300  # browser code vs Python, card by card
 ```
 
 ## Play
@@ -103,9 +107,10 @@ npm run ui
 Everything runs in the browser, so `npm run build-ui` gives a static site (in `web/dist/`) that
 can be served from anywhere. Each bot has a level, set from **Info → Livello bot**:
 - **Normale** (default): the network, which answers instantly.
-- **Facile**: the original app's MCTS bot, which the network beats by about 1.8 points per hand.
+- **Facile**: the original app's MCTS bot, which L1 beats by about 1.8 points per hand.
 
-The network's bots say a word on about 2 leads in 5, and read everyone's words, yours too.
+The network's bots say a word on about 1 lead in 4, and read everyone's words, yours too. After your
+*busso*, a partner whose 2 or 3 would win the trick plays it about 9 times in 10.
 
 ### Terminal
 
@@ -120,8 +125,12 @@ python -m becaccino.play --ckpt runs/<run>/ckpt_XXXXX.pt
 ## Training
 
 ```bash
-# L1, the default network
+# L1: from scratch
 python -m becaccino.train --run l1_long --iters 7200 --calls --save-every 200
+
+# K2, the default network: L1, then the meaning of busso
+python -m becaccino.train --run k2b_busso --init runs/l1_long/ckpt_07200.pt --iters 1200 --calls \
+    --busso 0.5 --busso-practice 0.25 --lr 1e-4 --lr-final 3e-5 --ent 0.01 --ent-final 0.003 --save-every 100
 
 # continue a stopped run exactly where it left off
 python -m becaccino.train --run l1_long --iters 7200 --calls --save-every 200 --resume runs/l1_long/latest.pt
@@ -137,9 +146,9 @@ python -m becaccino.train --run l1_long --iters 7200 --calls --save-every 200 --
 ## Evaluation
 
 ```bash
-python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt --y heuristic --deals 8000
-python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt --y ts:500 --deals 300 --chunk 60
-python -m becaccino.evaluate --x runs/l1_long/ckpt_07200.pt:search:k=128,pool=2048 --y runs/l1_long/ckpt_07200.pt --deals 200 --chunk 50
+python -m becaccino.evaluate --x runs/k2b_busso/ckpt_01200.pt --y heuristic --deals 8000
+python -m becaccino.evaluate --x runs/k2b_busso/ckpt_01200.pt --y ts:500 --deals 300 --chunk 60
+python -m becaccino.evaluate --x runs/k2b_busso/ckpt_01200.pt:search:k=128,pool=2048 --y runs/k2b_busso/ckpt_01200.pt --deals 200 --chunk 50
 ```
 
 Agent specs:
@@ -185,6 +194,9 @@ plays all four seats.
 - The reward is the hand-point difference between the teams, paid trick by trick.
 - An auxiliary head predicts **who holds each unseen card**.
 - The briscola choice and the call words are learned by the same network.
+- *Busso* is taught as a **habit, not a rule**: a player who says it without the 2 or 3, or a partner who
+  ignores it, pays a small cost on that decision. The bots still break the habit when their cards
+  make that worth more.
 
 **Search** (`becaccino/search.py`). At each card:
 1. Sample 2,048 deals of the unseen cards that fit the known voids (a volo counts as one), guided
