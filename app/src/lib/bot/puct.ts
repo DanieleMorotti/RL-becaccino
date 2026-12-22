@@ -125,7 +125,7 @@ export class PUCTSearch<State extends SearchableState<Action>, Action extends st
       throw new Error("Nodo radice assente dopo la ricerca.");
     }
 
-    const debug = Object.entries(rootNode.children)
+    const debug = Object.entries<Node<Action>>(rootNode.children)
       .map(([action, child]) => ({
         action: action as Action,
         visits: child.N,

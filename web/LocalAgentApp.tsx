@@ -1,10 +1,11 @@
-// The repo's local game against bots (src/local/LocalBotLabApp.tsx), with the trained network as a
-// bot. Screens, engine and assets are imported from app/src/. Each bot has a level, set from the Info
-// menu: Facile = the app's MCTS bot, Normale (default) = the network, running in the browser. A
-// network trained with calls says words when leading and reads everyone's words, the player's too.
+// The game against three bots. Screens, engine and card images come from app/. Each bot has a level, set
+// from the Info menu: Facile = the original app's MCTS bot, Normale (default) = the network, running in
+// the browser, Ricerca = network + search, only while the local search server is running (searchBot.ts).
+// The network says words when leading and reads everyone's words, the player's too.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Toaster, toast } from "sonner";
 import { BotDecision, DEFAULT_BOT_SETTINGS, chooseBotAction } from "../app/src/lib/bot/becaccinoBot";
+import { chooseSearchBotAction, searchAvailable } from "./searchBot";
 import { RlModel, chooseRlBotAction, loadRlModel } from "./rlBot";
 import {
   LocalMatchSnapshot,
@@ -17,9 +18,12 @@ import {
   startNextHand,
 } from "../app/src/lib/becaccinoEngine";
 import { SUITS } from "../app/src/lib/gameLogic";
-import LocalGameScreen, { BotLevel } from "../app/src/local/LocalGameScreen";
+import LocalGameScreen, { BotLevel, playedLevel } from "../app/src/local/LocalGameScreen";
 import LocalSetupScreen from "../app/src/local/LocalSetupScreen";
-import modelUrl from "./becaccino-rl.bin?url";
+
+const PUBLISHED_WEIGHTS = "https://huggingface.co/danmor/rl-becaccino/resolve/main/becaccino_k2_int8.safetensors";
+/** Locally, a network exported to web/weights.safetensors (scripts/export_web.py) is used in its place. */
+const WEIGHTS_URLS = import.meta.env.DEV ? ["/weights.safetensors", PUBLISHED_WEIGHTS] : [PUBLISHED_WEIGHTS];
 
 const LOCAL_MATCH_STORAGE_KEY = "becaccino:local-bot-match";
 const LOCAL_AUTO_BOTS_STORAGE_KEY = "becaccino:local-bot-auto";
@@ -64,7 +68,7 @@ function clearStoredLocalState() {
   localStorage.removeItem(LOCAL_AUTO_BOTS_STORAGE_KEY);
 }
 
-export default function LocalBotLabApp() {
+export default function LocalAgentApp() {
   const [match, setMatch] = useState<LocalMatchSnapshot | null>(() => loadStoredMatch());
   const [autoBots, setAutoBots] = useState(() => loadStoredAutoBots());
   const [lastBotDecision, setLastBotDecision] = useState<BotDecision | null>(null);
@@ -83,7 +87,7 @@ export default function LocalBotLabApp() {
 
   useEffect(() => {
     let cancelled = false;
-    loadRlModel(modelUrl)
+    loadRlModel(WEIGHTS_URLS)
       .then((model) => {
         if (!cancelled) setRlModel(model);
       })
@@ -96,6 +100,14 @@ export default function LocalBotLabApp() {
       cancelled = true;
     };
   }, []);
+
+  const [searchReady, setSearchReady] = useState(false);
+  useEffect(() => {
+    searchAvailable().then(setSearchReady);
+  }, []);
+  const availableLevels: BotLevel[] = ["facile"];
+  if (rlModel || !rlFailed) availableLevels.push("normale");
+  if (searchReady) availableLevels.push("ricerca");
 
   const currentPlayer = useMemo(() => {
     if (!match) return null;
@@ -170,43 +182,37 @@ export default function LocalBotLabApp() {
     }, match.room.phase === "choose_briscola" ? 700 : 900);
 
     return () => window.clearTimeout(timer);
-  }, [match, autoBots, rlModel, rlFailed, botLevels]);
+  }, [match, autoBots, rlModel, rlFailed, botLevels, searchReady]);
 
   const runBotStep = async () => {
     await new Promise<void>((resolve) => {
       window.setTimeout(resolve, 0);
     });
 
-    let decision: BotDecision | null = null;
-
-    setMatch((current) => {
-      if (!current) return current;
-      if (current.room.status === "ended" || current.room.phase === "ended") {
-        return current;
+    if (!match || match.room.status === "ended" || match.room.phase === "ended" || !isBotTurn(match)) return;
+    const botId = getCurrentPlayerId(match)!;
+    const alone = () =>
+      rlModel ? chooseRlBotAction(rlModel, match, botId, CALL_BIAS) : chooseBotAction(match, botId, DEFAULT_BOT_SETTINGS);
+    try {
+      const level = playedLevel(botLevels[botId], availableLevels);
+      let decision: BotDecision;
+      if (level === "ricerca") {
+        decision = await chooseSearchBotAction(match, botId, CALL_BIAS).catch(() => {
+          toast.error("Il server di ricerca non risponde: i bot continuano senza.");
+          setSearchReady(false);
+          return alone();
+        });
+      } else {
+        decision = level === "normale" ? alone() : chooseBotAction(match, botId, DEFAULT_BOT_SETTINGS);
       }
-      const currentPlayerId = getCurrentPlayerId(current);
-      const player = currentPlayerId ? getPlayer(current, currentPlayerId) : null;
-      if (!player?.isBot) {
-        return current;
-      }
-
-      try {
-        decision =
-          rlModel && (botLevels[player.id] ?? "normale") === "normale"
-            ? chooseRlBotAction(rlModel, current, player.id, CALL_BIAS)
-            : chooseBotAction(current, player.id, DEFAULT_BOT_SETTINGS);
-        if (decision.kind === "choose_briscola") {
-          return chooseBriscola(current, player.id, decision.action);
-        }
-        return playCard(current, player.id, decision.action, decision.callWord);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Errore durante il turno del bot.");
-        return current;
-      }
-    });
-
-    if (decision) {
+      const next =
+        decision.kind === "choose_briscola"
+          ? chooseBriscola(match, botId, decision.action)
+          : playCard(match, botId, decision.action, decision.callWord);
+      setMatch((current) => (current === match ? next : current)); // the game moved on meanwhile: drop it
       setLastBotDecision(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Errore durante il turno del bot.");
     }
   };
 
@@ -242,7 +248,7 @@ export default function LocalBotLabApp() {
           match={match}
           autoBots={autoBots}
           botLevels={botLevels}
-          networkAvailable={!rlFailed}
+          availableLevels={availableLevels}
           currentPlayer={currentPlayer}
           lastBotDecision={lastBotDecision}
           onExit={() => {
@@ -252,7 +258,7 @@ export default function LocalBotLabApp() {
           }}
           onNewMatch={() => {
             setMatch((current) =>
-              current ? createLocalMatch(current.currentUser.displayName || "Tester", current.room.targetPoints) : current
+              current ? createLocalMatch(current.currentUser.displayName || "Giocatore", current.room.targetPoints) : current
             );
             setLastBotDecision(null);
           }}

@@ -15,7 +15,7 @@ import {
   resolveTrick,
 } from "../becaccinoEngine";
 import { SearchChildDebug, PUCTSearch, SearchConfig, SearchableState } from "./puct";
-import { POINT_UNIT, TRICK_ORDER, TRICK_RANK, buildDeck, cardPoints, parseCard } from "../gameLogic";
+import { TRICK_ORDER, TRICK_RANK, buildDeck, cardPoints, parseCard } from "../gameLogic";
 
 const TOTAL_HAND_UNITS = 35;
 

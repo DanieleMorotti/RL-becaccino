@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "ui": "vite -c web/vite.config.ts",
-    "build-ui": "vite build -c web/vite.config.ts"
+    "build-ui": "vite build -c web/vite.config.ts",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
     "clsx": "^2.1.1",
@@ -18,9 +19,12 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.2.2",
     "@types/node": "^22.14.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.0.4",
     "tailwindcss": "^4.2.2",
     "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
     "vite": "^6.2.0"
   }
 }

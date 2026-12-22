@@ -10,8 +10,8 @@
    the network's own distribution tilted by the search's per-card gains, pi(a) * exp(gain(a) / tau),
    so every searched position says how much better or worse each card is, not only which one won.
 
-    python -m becaccino.distill generate --base runs/v2/ckpt_01200.pt --out runs/b4_data --seed 1 --hands 2048
-    python -m becaccino.distill train --base runs/v2/ckpt_01200.pt --data runs/b4_data --run b4_distill
+    python -m becaccino.experiments.distill generate --base runs/v2/ckpt_01200.pt --out runs/b4_data --seed 1 --hands 2048
+    python -m becaccino.experiments.distill train --base runs/v2/ckpt_01200.pt --data runs/b4_data --run b4_distill
 """
 from __future__ import annotations
 
@@ -19,19 +19,17 @@ import argparse
 import json
 import math
 import time
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from .agents import NNAgent
-from .arena import play_duplicate
-from .device import pick_device
-from .nets import load_checkpoint, save_checkpoint
-from .search import SearchAgent
-from .venv import VecEnv
-
-RL = Path(__file__).resolve().parents[1]
+from ..agents import NNAgent
+from ..arena import play_duplicate
+from ..device import pick_device
+from ..nets import load_checkpoint, save_checkpoint
+from ..paths import RUNS, resolve
+from ..search import SearchAgent
+from ..venv import VecEnv
 
 
 @torch.no_grad()
@@ -39,7 +37,7 @@ def generate(args):
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     dev = pick_device(args.device)
-    out = (RL / args.out) if not Path(args.out).is_absolute() else Path(args.out)
+    out = resolve(args.out)
     out.mkdir(parents=True, exist_ok=True)
     actor, critic = load_checkpoint(args.base, dev, with_critic=True)
     net = NNAgent(actor)
@@ -75,7 +73,7 @@ def generate(args):
 
 
 def load_shards(shards):
-    parts = [torch.load(s, weights_only=False) for s in shards]
+    parts = [torch.load(s, weights_only=True) for s in shards]
     keys = set.intersection(*(set(p) for p in parts))  # older shards have no per-card gains
     return {k: torch.cat([p[k] for p in parts]) for k in keys}
 
@@ -85,13 +83,12 @@ def train(args):
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     dev = pick_device(args.device)
-    run_dir = RL / "runs" / args.run
+    run_dir = RUNS / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
-    data_dir = (RL / args.data) if not Path(args.data).is_absolute() else Path(args.data)
-    shards = sorted(data_dir.glob("shard_*.pt"))
+    shards = sorted(resolve(args.data).glob("shard_*.pt"))
     if args.target == "soft":  # only shards that carry the search's per-card gains
-        shards = [sh for sh in shards if "gain" in torch.load(sh, weights_only=False)]
+        shards = [sh for sh in shards if "gain" in torch.load(sh, weights_only=True)]
     # whole shards are held out, so that no hand is split and all stages of the hand are represented
     every = max(2, round(1 / args.val))
     val = load_shards(shards[::every])
@@ -127,6 +124,7 @@ def train(args):
     def xent(logits, tgt):
         logp = logits.log_softmax(1).masked_fill(tgt == 0, 0.0)
         return -(tgt * logp).sum(1)
+
     opt = torch.optim.Adam(actor.parameters(), lr=args.lr, eps=1e-5)
     steps_per_epoch = math.ceil(tr["obs"].shape[0] / args.minibatch)
     total = args.epochs * steps_per_epoch
@@ -174,10 +172,8 @@ def train(args):
         actor.train()
 
     actor.eval()
-    base = NNAgent(base_actor)
-    for name, deals in (("base", args.play_deals),):
-        r = play_duplicate(NNAgent(actor), base, deals, device=dev, seed=4242)
-        print(f"play: distilled vs {name}: {r['margin']:+.2f} ± {1.96 * r['se']:.2f} over {deals} duplicate deals", flush=True)
+    r = play_duplicate(NNAgent(actor), NNAgent(base_actor), args.play_deals, device=dev, seed=4242)
+    print(f"play: distilled vs base: {r['margin']:+.2f} ± {1.96 * r['se']:.2f} over {args.play_deals} duplicate deals", flush=True)
 
 
 def main():

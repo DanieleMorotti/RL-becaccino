@@ -13,10 +13,10 @@ Transformer input: one token per card (its 26 features plus a learned embedding 
 one token for the game-level features; card logits and hidden-card predictions come from the card
 tokens.
 
-    python -m becaccino.arch_test gen --base runs/v2/ckpt_01200.pt --out runs/et1_data.pt --hands 10000
-    python -m becaccino.arch_test fit --data runs/et1_data.pt --model mlp --width 512 --blocks 3
-    python -m becaccino.arch_test fit --data runs/et1_data.pt --model tf --d 192 --layers 5
-    python -m becaccino.arch_test sweep --data runs/et1_data.pt --grid runs/grid.txt --log runs/sweep.jsonl
+    python -m becaccino.experiments.arch_test gen --base runs/v2/ckpt_01200.pt --out runs/et1_data.pt --hands 10000
+    python -m becaccino.experiments.arch_test fit --data runs/et1_data.pt --model mlp --width 512 --blocks 3
+    python -m becaccino.experiments.arch_test fit --data runs/et1_data.pt --model tf --d 192 --layers 5
+    python -m becaccino.experiments.arch_test sweep --data runs/et1_data.pt --grid runs/grid.txt --log runs/sweep.jsonl
 
 E-A1 (efficient variants of the MLP, same benchmark): gated blocks (`--block glu`), the same blocks
 applied several times (`--repeat`), swapping the three side suits as data augmentation
@@ -33,26 +33,21 @@ import json
 import math
 import shlex
 import time
-from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .device import pick_device
-from .features import (G0, PERMS, READ_DIM, history, random_side_suits, read_features, swap_cards, swap_obs,
+from ..agents import trump_candidates
+from ..device import pick_device
+from ..features import (G0, READ_DIM, history, random_side_suits, read_features, swap_cards, swap_obs,
                        trick_strength)
-from .nets import NEG, ResBlock, load_checkpoint
-from .search import trump_candidates
-from .venv import ACTOR_DIM, CARD_F, RANK_UNITS, VecEnv
+from ..nets import NEG, ResBlock, load_checkpoint
+from ..paths import resolve
+from ..venv import ACTOR_DIM, CARD_F, RANK_UNITS, VecEnv
 
-RL = Path(__file__).resolve().parents[1]
 G_DIM = ACTOR_DIM - 40 * CARD_F
 MORE_DIM = 5 * 40 + 6 + 9 + 3 + 2 * 40 + 1 + 6 + 1 + 8 + 24 + 12 + 3
-
-
-def resolve(path: str) -> Path:
-    return Path(path) if Path(path).is_absolute() else RL / path
 
 
 # ------------------------------------------------------------------ data
@@ -73,7 +68,7 @@ def gen(args):
             logits, _ = actor.policy_and_belief(obs, legal)
             holder = extra.view(n, 40, 3).argmax(-1)        # 0 next, 1 partner, 2 previous
             hidden = extra.view(n, 40, 3).sum(-1) > 0        # cards the player cannot see
-            parts["obs"].append(obs.half().cpu())
+            parts["obs"].append(obs[:, :ACTOR_DIM].half().cpu())  # the models here do not read calls
             parts["legal"].append(legal.cpu())
             parts["holder"].append(holder.to(torch.int8).cpu())
             parts["hidden"].append(hidden.cpu())
@@ -381,7 +376,7 @@ def evaluate(model, val, dev, chunk=8192):
 
 
 def load_split(args):
-    data = torch.load(resolve(args.data), weights_only=False)
+    data = torch.load(resolve(args.data), weights_only=True)
     if getattr(args, "with_future", False):
         data.update(future_targets(data))
     hands = data["hand"].unique()

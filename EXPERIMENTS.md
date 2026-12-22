@@ -12,20 +12,22 @@ Each entry gives what was run, the exact command or script, and the result, so i
   - `ts:500`: the app's MCTS bot (`app/src/lib/bot`, 500 simulations per move, with its own call words between partners), run in its real TypeScript code through `bridge/bot_server.ts`. Slow, so a few hundred deals per comparison. Against `heuristic` it is roughly level (heuristic −0.35 ± 0.86 on only 20 deals).
   - earlier checkpoints of the same run, to measure progress within a run.
 - **Command:** `python -m becaccino.evaluate --x SPEC --y SPEC --deals N [--chunk C] [--seed S]`. Agent specs are listed in `README.md`.
+- **What is published:** the last network, K2 (`README.md`). The other checkpoints, and the one-off scripts named under `runs/`, are not in the repository; the commands below retrain them.
 - **Caveat:** there is no human benchmark. All strength claims are relative to the opponents above.
 
 ## Game and simulator
 
 | Item | Choice | Where |
 |---|---|---|
-| Rules | 40 cards, 4 players in 2 teams, chooser names the briscola and leads, follow suit if able, last trick +1 point, 11 points per hand, no maraffa bonus | same as `src/lib/becaccinoEngine.ts` |
+| Rules | 40 cards, 4 players in 2 teams, chooser names the briscola and leads, follow suit if able, last trick +1 point, 11 points per hand, no maraffa bonus | same as `app/src/lib/becaccinoEngine.ts` |
 | Simulator | all hands of a batch advance in lockstep as PyTorch tensors; the deck is rotated so the briscola is always suit 0 | `becaccino/venv.py` |
 | Rule check | 3000 random hands played by the TypeScript engine and replayed in the simulator: turn order, legal cards, trick winners, thirds of a point and hand points identical | `bridge/gen_games.ts`, `scripts/check_rules.py` |
-| Not modelled | call words (busso, striscio, volo): the agent neither says nor hears them; match score: the agent maximises the point difference of the current hand only | — |
+| Call words | busso, volo and striscio, said when leading and heard by everyone; volo and striscio only when true. Modelled from C1 on: earlier networks neither say nor hear them | `becaccino/venv.py` |
+| Not modelled | match score: the agent maximises the point difference of the current hand only | — |
 
 ## Experiments
 
-### E1 — PPO self-play with an all-hands critic (`runs/v2`) — current network
+### E1 — PPO self-play with an all-hands critic (`runs/v2`) — the first reference network
 
 - **Observation** (1091 values, own hand and public history only): 26 features for each of the 40 cards (in hand, legal, unseen, who played it, trick and position, won the trick, on the table, currently winning, share of higher unseen cards of the suit) plus 51 global ones (lead suit, position, trick number, chooser, known voids, running points, cards left per suit). Seats are relative to the player.
 - **Model** (`becaccino/nets.py`): residual MLP, 512 wide, 3 blocks, 2.2M parameters. Heads: card (40), briscola (one score per candidate suit, each evaluated in its own rotated frame), and an auxiliary head that predicts which other player holds each unseen card.
@@ -189,8 +191,8 @@ Command pattern: `python -m becaccino.evaluate --x runs/v2/ckpt_01200.pt+heurist
 
 **Idea:** S1 is too slow to run on the millions of positions a "learn from the search" loop needs. With the deal known and the network finishing the hand greedily, the result of each card is a fixed number, so a network that sees all hands can learn it by regression without label noise. Inside the search it would replace one play-out per legal card with one forward pass per sampled deal.
 
-- **Model and data** (`becaccino/oracle_q.py`): trunk of the critic's size (512 × 3), initialised from E1's critic, one output per card; target = result of every legal card on the real deal with E1 finishing the hand (`lookahead_values`), centred over the legal cards. Positions from E1's self-play, 12 per hand, 20% of moves sampled from the policy instead of greedy. 120 iterations, 8.6M positions, 2 epochs each, learning rate 3e-4 → 3e-5.
-- **Command:** `python -m becaccino.oracle_q --base runs/v2/ckpt_01200.pt --run b3_oracle_q --iters 120`
+- **Model and data** (`becaccino/experiments/oracle_q.py`): trunk of the critic's size (512 × 3), initialised from E1's critic, one output per card; target = result of every legal card on the real deal with E1 finishing the hand (`lookahead_values`), centred over the legal cards. Positions from E1's self-play, 12 per hand, 20% of moves sampled from the policy instead of greedy. 120 iterations, 8.6M positions, 2 epochs each, learning rate 3e-4 → 3e-5.
+- **Command:** `python -m becaccino.experiments.oracle_q --base runs/v2/ckpt_01200.pt --run b3_oracle_q --iters 120`
 - **Fit on 143k held-out positions:** 19% of the variance between cards explained (still rising slowly at the end). The network's own card is an exact best one in 76% of positions, the predicted best card in 80%; the predicted best card gains +0.12 points per decision over the network's card, the exact best +0.72.
 - **In play, choosing the predicted best card on the true deal** (a diagnostic, it sees the hidden hands) vs E1: +1.59 ± 0.05 over 4000 deals. Exact values +3.16 ± 0.12; E1's critic one card ahead +0.19 ± 0.26 (S1).
 
@@ -231,7 +233,7 @@ Times on 2 CPU threads. Timing of S1 alone: weighting 241 ms, play-outs 119 ms p
 
 **Idea:** one step of the AlphaZero loop. The search (S1) beats the network by +0.74 per hand; if the network is trained to play what the search plays, it should take over part of that gain at no cost per decision, and the step can be repeated.
 
-- **Data** (`becaccino/distill.py generate`): E1 plays itself and the search (S1 settings: 2048 deals weighted, 128 played out, z = 2) picks every card that has a choice. Every position is stored with E1's card and the search's card. From the second batch on, also the search's estimate for every legal card: average gain over E1's card in hand points, and its standard error. 84 shards of 64 hands, 157k positions, of which 94k with per-card gains. The search changed 8.5% of the cards. About 8 positions per second.
+- **Data** (`becaccino/experiments/distill.py generate`): E1 plays itself and the search (S1 settings: 2048 deals weighted, 128 played out, z = 2) picks every card that has a choice. Every position is stored with E1's card and the search's card. From the second batch on, also the search's estimate for every legal card: average gain over E1's card in hand points, and its standard error. 84 shards of 64 hands, 157k positions, of which 94k with per-card gains. The search changed 8.5% of the cards. About 8 positions per second.
 - **Training** (`distill.py train`): E1's policy fine-tuned from its weights; whole shards held out (5%); then distilled vs E1 greedy over 8000 duplicate deals (`seed 4242`). "Hard": cross-entropy to the search's card. "Soft": cross-entropy to E1's own distribution tilted by the gains, π(a)·exp(gain(a)/τ); "shrunk": each gain multiplied by g²/(g² + se²).
 
 | Target | Positions | Learning rate, epochs | Follows the search's changes (held out) | Agrees with E1 (held out) | vs E1 |
@@ -247,14 +249,14 @@ Times on 2 CPU threads. Timing of S1 alone: weighting 241 ms, play-outs 119 ms p
 
 **Conclusion:** the network learns the search's corrections on the positions it is trained on and none of it carries over to new positions, and four times the data shows no trend. With hard labels it is worse: about 5k informative labels against 55k that only repeat E1's card, and the fit breaks E1's own choices (−0.14). The search's gain comes from computation on each position (sampling the hidden hands from the others' play and playing them out), which the network does not pick up from 10⁴–10⁵ examples; AlphaZero-style loops use millions, about 35 hours of generation per million positions at this speed. The search stays at play time (web UI) and the loop is not pursued at this scale.
 
-### E-T1 — Shallow transformer over the cards vs the residual MLP, supervised (`becaccino/arch_test.py`) — reads the hidden hands better, even than E1's head; 30× slower
+### E-T1 — Shallow transformer over the cards vs the residual MLP, supervised (`becaccino/experiments/arch_test.py`) — reads the hidden hands better, even than E1's head; 30× slower
 
 **Question:** would a transformer read the game better than the MLP at about the same number of parameters? Tested without RL: same positions, same targets, trained from scratch, compared on held-out hands.
 
 - **Data** (`arch_test.py gen`): E1 (greedy) plays hands against itself; every position (all 40 per hand) stored with the player's observation, the true holder of every hidden card, and E1's card distribution. 10k hands (400k positions), and 40k hands (1.6M positions); 10% of the hands held out.
 - **Targets:** who holds each hidden card among the other three (cross-entropy averaged over the hidden cards; guessing gives 1.099), and E1's card (cross-entropy to its distribution, positions with a choice). Both losses summed.
 - **Models:** the residual MLP of E1 on the flat observation; a pre-norm transformer with one token per card (its 26 features plus a learned card embedding) and one token for the game-level features, card outputs from the card tokens. AdamW 3e-4, weight decay 0.01, cosine, minibatch 1024. E1's own hidden-card head (trained along with its policy during RL) as reference.
-- **Commands:** `python -m becaccino.arch_test gen --base runs/v2/ckpt_01200.pt --out runs/et1/data.pt --hands 10000`, then `fit --data runs/et1/data.pt --model mlp --width 512 --blocks 3` / `--model tf --d 192 --layers 5` / `--model e1`.
+- **Commands:** `python -m becaccino.experiments.arch_test gen --base runs/v2/ckpt_01200.pt --out runs/et1/data.pt --hands 10000`, then `fit --data runs/et1/data.pt --model mlp --width 512 --blocks 3` / `--model tf --d 192 --layers 5` / `--model e1`.
 
 | Model | Parameters | Training positions × epochs | Hidden cards: error | Hidden cards: right | Agrees with E1 | Forward, 4096 positions |
 |---|---|---|---|---|---|---|
@@ -272,12 +274,12 @@ Training time for 360k × 10: MLP 512 × 3 1 minute, transformer d 192 27 minute
 
 **Conclusion:** at the same size and data the transformer reads the hidden hands clearly better than the MLP, and with 1.44M positions it goes beyond E1's own head (0.904 against 0.940, i.e. 23% more of the gap from guessing closed), even though that head was trained on far more positions during RL; with enough training it also imitates E1's card better than an MLP does. The price is about 30 times the compute per forward pass, which makes a full self-play training with it about ten times longer and rules it out for the search's play-outs. It fits where it is called once per decision: as the hidden-card model that proposes the deals for the search (saved in `runs/et1/tf_d192_L5.pt`).
 
-### E-A1 — Cheaper ways to a better MLP, same supervised benchmark (`becaccino/arch_test.py`) — read features and side-suit swapping help, width needs more data
+### E-A1 — Cheaper ways to a better MLP, same supervised benchmark (`becaccino/experiments/arch_test.py`) — read features and side-suit swapping help, width needs more data
 
 **Question:** which changes to the MLP read the hidden hands better without the transformer's cost? Same data, targets and held-out hands as E-T1 (1.6M positions, 1.44M for training), MLPs only.
 
 - **Variants** (`fit` options): shape (`--width`, `--blocks`); gated blocks, SwiGLU with 2/3 hidden width at the same parameters (`--block glu`); the same blocks applied twice or one block six times (`--repeat`); a random permutation of the three side suits per position, exact since the briscola is always suit 0 (`--augment`); extra training-only targets: next card of each other player, who wins the current trick, share of the points still to come for the player's team (`--aux`); without the hidden-card target (`--belief-weight 0`); read features worked out from the play so far and appended to the input (`--read`): per other player and suit, cards played, leads, high leads, discards, points thrown on a trick the partner was winning, points given to the opponents, the highest rank still possible after following low on a trick the opponents were winning, and per hidden card whether a void or that ceiling rules it out for each player.
-- **Commands:** `python -m becaccino.arch_test sweep --data runs/et1/data_big.pt --grid runs/ea1/grid.txt --log runs/ea1/results.jsonl`, one line of `fit` options per model. Two seeds of the reference differ by 0.0005 in error and 0.1% in agreement.
+- **Commands:** `python -m becaccino.experiments.arch_test sweep --data runs/et1/data_big.pt --grid runs/ea1/grid.txt --log runs/ea1/results.jsonl`, one line of `fit` options per model. Two seeds of the reference differ by 0.0005 in error and 0.1% in agreement.
 
 | Model | Parameters | Epochs | Hidden cards: error | Hidden cards: right | Agrees with E1 | Forward, 4096 positions (GPU) |
 |---|---|---|---|---|---|---|
@@ -301,7 +303,7 @@ The forward time with read features includes computing them from the observation
 
 **Conclusion:** at 4 epochs the comparison mostly measured learning speed: three times the epochs gives the reference as much as doubling its width did. With enough training, more depth or width alone adds little to reading the hidden hands, and 1024 × 3 begins to overfit 1.44M positions; gated blocks, repeated blocks and the extra targets give nothing, while the hidden-card target does help the choice of card. What helps is information and data: the read features and the swapped side suits each lower the error by 0.007 on top of the longer training, and on the wide network together they reach 0.927: better than E1's own head (0.940), about halfway from the plain MLP (0.953) to the transformer (0.904), at about a twentieth of the transformer's compute. Next: a PPO run with read features computed in the simulator and side-suit swapping, on a wider network.
 
-### E-A2 — More input features, same benchmark (`becaccino/arch_test.py --more`) — the read features carry the gain, the rest adds little
+### E-A2 — More input features, same benchmark (`becaccino/experiments/arch_test.py --more`) — the read features carry the gain, the rest adds little
 
 **Question:** do further hand-made inputs help beyond E-A1's read features? All new groups at once against the best inputs so far, same size.
 
@@ -546,6 +548,8 @@ The forward time with read features includes computing them from the observation
 
 **Conclusion:** int8 halves the file with no measurable change in play (the margin is within ±0.004, all four sets within ±0.007). 4 bits cost a small but clear 0.025 points per hand. int8 is the format for a public demo.
 
+**Same check on K2, the published network:** int8 against full precision +0.000 ± 0.005 (4 × 8000 duplicate deals); against the heuristic +2.10 in int8 and +2.11 at full precision (the same 8000 deals, ± 0.04).
+
 ### L1b — Is the last checkpoint the best? L1's previous four checkpoints against its last (`runs/l1_long/late_ckpts.py`) — yes, by a little
 
 **Question:** self-play sees new hands at every iteration, so there is no fixed set to overfit, but a network could drift into play that only works against itself. Is L1 at iteration 7200 better than its earlier checkpoints?
@@ -642,7 +646,7 @@ Search statistics: network's card changed in 9.2% of decisions (7.4% against C1 
 
 **Question:** can the network learn busso as people use it? "I keep the 2 or 3 of this suit: win this trick with your highest card and lead the suit back, so that I win the next one too." K1 taught only the partner's side.
 
-- **Change from K1:** the habit covers both players (`BussoHabit` in `train.py`; K1 used an earlier form of `--busso`). The caller says busso when it leads a card below the ace and keeps the 2 or 3 of the suit, in tricks 1–6, and never without one of them. The partner plays its highest card of the suit when that would take the trick and, after winning, leads the suit back. A lapse costs 0.5 hand points on that player's own decision only, not in the team's return. In a quarter of the training hands every expected busso is said for the leader, so partners always have some to learn from.
+- **Change from K1:** the habit covers both players (`becaccino/busso.py`; K1 used an earlier form of `--busso`). The caller says busso when it leads a card below the ace and keeps the 2 or 3 of the suit, in tricks 1–6, and never without one of them. The partner plays its highest card of the suit when that would take the trick and, after winning, leads the suit back. A lapse costs 0.5 hand points on that player's own decision only, not in the team's return. In a quarter of the training hands every expected busso is said for the leader, so partners always have some to learn from.
 - **Command:** `python -m becaccino.train --run k2b_busso --init runs/l1_long/ckpt_07200.pt --iters 1200 --calls --busso 0.5 --busso-practice 0.25 --lr 1e-4 --lr-final 3e-5 --ent 0.01 --ent-final 0.003 --eval-vs runs/l1_long/ckpt_07200.pt --eval-every 50 --save-every 100` (3 hours).
 - **A first version was stopped at 200 iterations:** the cost of staying silent also fell on the card led, so the bots halved their low leads from suits with the 2 or 3 (15% to 7% of leads). The cost of a word is now counted against its average over the words for that card.
 
@@ -659,6 +663,7 @@ Search statistics: network's card changed in 9.2% of decisions (7.4% against C1 
 |---|---|---|
 | Against L1 | — | **−0.069 ± 0.015** |
 | Against the heuristic (8000 deals, seed 777) | +2.11 | +2.14 |
+| Against the app's MCTS bot (`ts:500`, 300 deals, seed 777) | +1.77 ± 0.21, 82% of matches | +1.57 ± 0.20, 79% |
 | Partner of a strong player who says busso this way, against two L1 | −0.028 ± 0.010 | −0.071 ± 0.014 |
 | Partner of a plain player (the heuristic) who says busso this way, against two L1 | −1.255 ± 0.018 | −1.258 ± 0.018 |
 

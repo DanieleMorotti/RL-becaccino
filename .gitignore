@@ -1,8 +1,10 @@
 .venv/
 runs/
 __pycache__/
-# trained weights are not versioned for now
-web/*.bin
+# trained weights are on Hugging Face, not here
+weights/
+web/*.safetensors
+huggingface/
 # private working notes
 NOTES.md
 node_modules/

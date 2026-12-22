@@ -1,4 +1,4 @@
-"""Lets the Python arena play against the existing TypeScript bot (src/lib/bot).
+"""Lets the Python arena play against the original app's TypeScript bot (app/src/lib/bot).
 
 A pool of Node workers runs bridge/bot_server.ts; each decision of the TS bot is a
 JSON request built from the VecEnv state.  Seat mapping: the TS engine advances
@@ -11,21 +11,19 @@ import json
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import torch
 
+from .paths import ROOT
 from .venv import CALLS, SUITS, VecEnv, card_id, card_name
-
-RL = Path(__file__).resolve().parents[1]
 
 
 class _Worker:
     def __init__(self):
         self.proc = subprocess.Popen(
             # node + tsx's own entry point: the same on Windows, macOS and Linux
-            ["node", str(RL / "node_modules" / "tsx" / "dist" / "cli.mjs"), str(RL / "bridge" / "bot_server.ts")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, cwd=str(RL),
+            ["node", str(ROOT / "node_modules/tsx/dist/cli.mjs"), str(ROOT / "bridge/bot_server.ts")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, cwd=ROOT,
         )
         self.lock = threading.Lock()
 

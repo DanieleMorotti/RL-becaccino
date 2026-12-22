@@ -1,4 +1,4 @@
-import { Play, WandSparkles } from "lucide-react";
+import { Play } from "lucide-react";
 import { useEffect, useState } from "react";
 
 interface LocalSetupScreenProps {
@@ -6,7 +6,7 @@ interface LocalSetupScreenProps {
 }
 
 export default function LocalSetupScreen({ onStart }: LocalSetupScreenProps) {
-  const [playerName, setPlayerName] = useState("Tester");
+  const [playerName, setPlayerName] = useState("Giocatore");
   const [targetPoints, setTargetPoints] = useState("31");
 
   useEffect(() => {
@@ -24,39 +24,39 @@ export default function LocalSetupScreen({ onStart }: LocalSetupScreenProps) {
       <div className="relative z-10 mx-auto flex min-h-screen max-w-5xl items-center px-6 py-10">
         <div className="grid w-full gap-8 lg:grid-cols-[1.2fr_0.9fr]">
           <div className="flex flex-col justify-center gap-6 text-emerald-50">
-            <div className="inline-flex w-fit items-center gap-2 rounded-full border border-emerald-200/20 bg-white/10 px-4 py-1.5 text-xs font-semibold uppercase tracking-[0.22em] text-emerald-100/80">
-              <WandSparkles className="h-4 w-4" />
-              Local Bot Lab
+            <div className="flex items-center gap-4">
+              <img src={`${import.meta.env.BASE_URL}icons/logo.png`} alt="" className="h-24 w-24 sm:h-28 sm:w-28" />
+              <span className="text-sm font-semibold uppercase tracking-[0.22em] text-emerald-100/80">RL-becaccino</span>
             </div>
             <div>
               <h1 className="max-w-3xl text-4xl font-serif font-bold leading-tight sm:text-5xl">
-                Ambiente locale per testare i bot dentro l&apos;interfaccia di gioco.
+                Gioca a Becaccino contro una rete neurale.
               </h1>
               <p className="mt-4 max-w-2xl text-base text-emerald-100/80 sm:text-lg">
-                Una sola postazione umana, tre bot automatici, tutte le mani visibili e un pannello per decidere impostazioni dei bot.
+                Ha imparato da sola, giocando 69 milioni di mani contro se stessa. Il tuo compagno e i due avversari sono bot, e conoscono busso, volo e striscio.
               </p>
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="rounded-3xl border border-white/10 bg-white/10 p-4 backdrop-blur">
                 <div className="text-xs uppercase tracking-[0.2em] text-emerald-200">Giocatori</div>
-                <div className="mt-2 text-2xl font-bold">1 umano + 3 bot</div>
+                <div className="mt-2 text-2xl font-bold">Tu e 3 bot</div>
               </div>
               <div className="rounded-3xl border border-white/10 bg-white/10 p-4 backdrop-blur">
-                <div className="text-xs uppercase tracking-[0.2em] text-emerald-200">Visibilita</div>
-                <div className="mt-2 text-2xl font-bold">Tutte le mani</div>
+                <div className="text-xs uppercase tracking-[0.2em] text-emerald-200">Le carte</div>
+                <div className="mt-2 text-2xl font-bold">Vedono solo le loro</div>
               </div>
               <div className="rounded-3xl border border-white/10 bg-white/10 p-4 backdrop-blur">
-                <div className="text-xs uppercase tracking-[0.2em] text-emerald-200">Controllo</div>
-                <div className="mt-2 text-2xl font-bold">Auto o step</div>
+                <div className="text-xs uppercase tracking-[0.2em] text-emerald-200">Livelli</div>
+                <div className="mt-2 text-2xl font-bold">Facile o Normale</div>
               </div>
             </div>
           </div>
 
           <div className="rounded-[32px] border border-emerald-100/20 bg-white/95 p-6 shadow-2xl shadow-emerald-950/30 backdrop-blur">
             <div className="mb-6">
-              <h2 className="text-2xl font-serif font-bold text-emerald-950">Avvia sessione</h2>
+              <h2 className="text-2xl font-serif font-bold text-emerald-950">Nuova partita</h2>
               <p className="mt-2 text-sm text-emerald-800/75">
-                I bot usano euristiche e un algoritmo di ricerca per scegliere le mosse, tutto in locale.
+                Tutto gira nel browser. Il livello di ogni bot si cambia durante la partita, da Info.
               </p>
             </div>
 
@@ -71,7 +71,7 @@ export default function LocalSetupScreen({ onStart }: LocalSetupScreenProps) {
                   }}
                   maxLength={18}
                   className="w-full rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-emerald-950 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
-                  placeholder="Es. Tester"
+                  placeholder="Il tuo nome"
                 />
               </div>
 
@@ -88,11 +88,11 @@ export default function LocalSetupScreen({ onStart }: LocalSetupScreenProps) {
               </div>
 
               <button
-                onClick={() => onStart(playerName.trim() || "Tester", Number(targetPoints))}
+                onClick={() => onStart(playerName.trim() || "Giocatore", Number(targetPoints))}
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-700 px-4 py-3.5 font-semibold text-white shadow-lg shadow-emerald-700/25 transition hover:bg-emerald-800"
               >
                 <Play className="h-5 w-5" />
-                Avvia tavolo locale
+                Gioca
               </button>
             </div>
           </div>

@@ -1,15 +1,17 @@
 """Play Becaccino in the terminal against the trained agent.
 
     python -m becaccino.play                                              # raw network (instant)
-    python -m becaccino.play --search                                     # network + search (stronger)
+    python -m becaccino.play --search                                     # network + search (slower)
     python -m becaccino.play --hint                                       # also show what the bot would play in your seat
     python -m becaccino.play --words few                                  # the bots say fewer words
-    python -m becaccino.play --ckpt runs/v4_long/ckpt_03200.pt            # another network
+    python -m becaccino.play --ckpt runs/<run>/latest.pt                  # another network
+
+The default network, K2, is downloaded to weights/ the first time.
 
 You sit South; your partner (North) and both opponents (East, West) are the bot.
 Play goes South -> East -> North -> West.
 
-With a network trained with call words (the default, K2), whoever leads a trick may add a word:
+With a network trained with call words (like K2), whoever leads a trick may add a word:
 busso (I keep the 2 or 3 of that suit: play your highest card and lead the suit back), volo (the
 last card of that suit) or striscio (another card of that suit below the ace is left). The bots say
 them truthfully and read everyone's, yours too, as true. `--words` sets how often the bots speak:
@@ -21,9 +23,10 @@ import argparse
 
 import torch
 
-from .agents import NNAgent
+from .agents import NNAgent, agent_calls
 from .device import pick_device
 from .nets import load_checkpoint
+from .paths import DEFAULT_NET
 from .venv import CALLS, VecEnv
 
 SEATS = ["You", "East", "North (partner)", "West"]
@@ -59,23 +62,13 @@ def ask(prompt: str, n: int) -> int:
         print(f"  type a number between 1 and {n}")
 
 
-def bot_word(actor, env: VecEnv, obs, card, bias: float) -> torch.Tensor:
-    """The network's word for leading with `card` (0 = none), with `bias` added to "no word"."""
-    if not actor.calls or env.t % 4 != 0:
-        return torch.zeros_like(card)
-    logits = actor.call_logits(actor.hidden(obs), card, env.call_mask(card))
-    logits[:, 0] += bias
-    return logits.argmax(1)
-
-
-def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) -> tuple[int, int, int]:
-    """Plays one hand, returns (my team's points, their points, chooser used)."""
+def play_hand(env: VecEnv, agent, talker: NNAgent, chooser: int | None, hint: bool) -> tuple[int, int, int]:
+    """Plays one hand, returns (my team's points, their points, chooser used). `agent` picks the bots'
+    cards, `talker` (the network alone) their words."""
     env.reset()
     if chooser is None:  # first hand: whoever holds the 4 of Denari
         chooser = int(env.owner[0, COINS_4])
     env.reset(owner=env.owner, chooser=torch.tensor([chooser], device=env.device))
-    if hasattr(agent, "reset"):
-        agent.reset()
     everyone = torch.ones(1, dtype=torch.bool, device=env.device)
 
     mine = [c for c in range(40) if int(env.owner[0, c]) == 0]
@@ -98,14 +91,13 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) 
     def real(canon: int) -> int:
         return (canon + 10 * trump) % 40
 
-    table: list[tuple[int, int]] = []
     for t in range(40):
         obs, _, legal = env.observe()
         seat = int(env.cur[0])
         if t % 4 == 0:
             print(f"\n-- Trick {t // 4 + 1} (briscola {SUIT_IT[trump]}) --")
         bot_action = agent.act(env, obs, legal, everyone)
-        bot_call = bot_word(agent.actor, env, obs, bot_action, bias)
+        bot_call = agent_calls(talker, env, obs, bot_action)
         if seat == 0:
             hand = [real(c) for c in env.hand_mask()[0].nonzero().flatten().tolist()]
             options = [real(c) for c in legal[0].nonzero().flatten().tolist()]
@@ -126,7 +118,6 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) 
         else:
             action, call = bot_action, bot_call
         card = real(int(action[0]))
-        table.append((seat, card))
         said = f"  -- {CALLS[int(call[0])].upper()}" if int(call[0]) else ""
         print(f"  {SEATS[seat]:16s} {name(card)}{said}")
         before = env.units[0].clone()
@@ -137,7 +128,6 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) 
             whole, thirds = divmod(gain, 3)
             worth = " ".join(x for x in (str(whole) if whole or not thirds else "", f"{thirds}/3" if thirds else "") if x)
             print(f"  -> {SEATS[winner]} take{'s' if winner else ''} the trick (worth {worth})")
-            table.clear()
     pts = env.points()[0].tolist()
     print(f"\nHand over: you and North {pts[0]}, East and West {pts[1]}")
     return pts[0], pts[1], chooser
@@ -145,8 +135,8 @@ def play_hand(env: VecEnv, agent, chooser: int | None, hint: bool, bias: float) 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="runs/k2b_busso/ckpt_01200.pt")
-    p.add_argument("--search", action="store_true", help="add decision-time search (slower, stronger)")
+    p.add_argument("--ckpt", default=DEFAULT_NET)
+    p.add_argument("--search", action="store_true", help="add decision-time search (slower; stronger against bots like itself)")
     p.add_argument("--worlds", type=int, default=128)
     p.add_argument("--pool", type=int, default=2048)
     p.add_argument("--hint", action="store_true", help="show the bot's move for your seat")
@@ -157,20 +147,21 @@ def main():
     p.add_argument("--seed", type=int, default=None)
     args = p.parse_args()
     dev = pick_device(args.device)
+    actor = load_checkpoint(args.ckpt, dev)
+    talker = NNAgent(actor, call_bias=WORD_BIAS[args.words])
     if args.search:
         from .search import SearchAgent
-        actor, critic = load_checkpoint(args.ckpt, dev, with_critic=True)
-        agent = SearchAgent(actor, critic, worlds=args.worlds, pool=args.pool)
+        agent = SearchAgent(actor, worlds=args.worlds, pool=args.pool)
     else:
-        agent = NNAgent(load_checkpoint(args.ckpt, dev))
+        agent = talker
     env = VecEnv(1, device=dev, seed=args.seed)
-    if not agent.actor.calls:
+    if not actor.calls:
         print("This network was trained without call words: nobody says them.")
     us = them = 0
     chooser = None
     with torch.no_grad():
         while us < args.target and them < args.target:
-            a, b, chooser = play_hand(env, agent, chooser, args.hint, WORD_BIAS[args.words])
+            a, b, chooser = play_hand(env, agent, talker, chooser, args.hint)
             us, them = us + a, them + b
             chooser = (chooser + 1) % 4
             print(f"Match score: you and North {us} - {them} East and West")

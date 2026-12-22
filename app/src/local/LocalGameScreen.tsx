@@ -30,18 +30,26 @@ import { cn } from "../lib/utils";
 
 const CALL_WORDS = ["Busso", "Volo", "Striscio"];
 
-/** How a bot plays: "facile" = the app's MCTS bot, "normale" = the trained network. */
-export type BotLevel = "facile" | "normale";
+/** How a bot plays: "facile" = the original app's MCTS bot, "normale" = the trained network, "ricerca" = network + search. */
+export type BotLevel = "facile" | "normale" | "ricerca";
 const BOT_LEVELS: { level: BotLevel; label: string; help: string }[] = [
   { level: "facile", label: "Facile", help: "Il bot MCTS dell'app." },
   { level: "normale", label: "Normale", help: "La rete neurale allenata giocando contro se stessa." },
+  { level: "ricerca", label: "Ricerca", help: "La rete, che prima di giocare prova le carte su molte distribuzioni possibili. Piu' lenta, non sempre piu' forte." },
 ];
+
+/** The level a bot really plays: the chosen one (default Normale), or the closest one available. */
+export function playedLevel(chosen: BotLevel | undefined, available: BotLevel[]): BotLevel {
+  const level = chosen ?? "normale";
+  if (available.includes(level)) return level;
+  return available.includes("normale") ? "normale" : "facile";
+}
 
 interface LocalGameScreenProps {
   match: LocalMatchSnapshot;
   autoBots: boolean;
   botLevels: Record<string, BotLevel>;
-  networkAvailable: boolean; // false: the network could not be loaded, every bot plays Facile
+  availableLevels: BotLevel[]; // no Normale: the network could not be loaded; Ricerca: only with its server
   currentPlayer: LocalPlayer | null;
   lastBotDecision: BotDecision | null;
   onExit: () => void;
@@ -57,7 +65,7 @@ export default function LocalGameScreen({
   match,
   autoBots,
   botLevels,
-  networkAvailable,
+  availableLevels,
   currentPlayer,
   lastBotDecision,
   onExit,
@@ -140,7 +148,6 @@ export default function LocalGameScreen({
       return (TRICK_RANK.get(b.rank) ?? 99) - (TRICK_RANK.get(a.rank) ?? 99);
     });
   }, [me?.hand]);
-
 
   const isCardPlayable = (card: string) => {
     if (phase !== "playing" || !isMyTurn || !room.briscolaSuit) return false;
@@ -426,9 +433,9 @@ export default function LocalGameScreen({
                       <span className="text-xs text-emerald-300">({player.team === me?.team ? "compagno" : "avversario"})</span>
                     </span>
                     <div className="flex gap-1">
-                      {BOT_LEVELS.map(({ level, label, help }) => {
-                        const disabled = level === "normale" && !networkAvailable;
-                        const active = (networkAvailable ? botLevels[player.id] ?? "normale" : "facile") === level;
+                      {BOT_LEVELS.filter(({ level }) => level !== "ricerca" || availableLevels.includes(level)).map(({ level, label, help }) => {
+                        const disabled = !availableLevels.includes(level);
+                        const active = playedLevel(botLevels[player.id], availableLevels) === level;
                         return (
                           <button
                             key={level}
@@ -449,8 +456,11 @@ export default function LocalGameScreen({
                   </div>
                 ))}
                 <p className="text-xs leading-snug text-emerald-200/80">
-                  Facile: il bot MCTS dell'app. Normale: la rete neurale, che batte il bot MCTS di circa 1,8 punti a mano.
-                  {networkAvailable ? "" : " La rete non e' disponibile: tutti i bot giocano Facile."}
+                  Facile: il bot MCTS dell'app. Normale: la rete neurale, che batte il bot MCTS di circa 1,6 punti a mano.
+                  {availableLevels.includes("ricerca")
+                    ? " Ricerca: la rete prova le carte su molte distribuzioni possibili; piu' lenta, non sempre piu' forte."
+                    : ""}
+                  {availableLevels.includes("normale") ? "" : " La rete non e' disponibile: tutti i bot giocano Facile."}
                 </p>
               </div>
             </div>
@@ -700,7 +710,7 @@ export default function LocalGameScreen({
               </button>
             </div>
             <div className="mt-5 text-sm text-emerald-200/85">
-              Ritorno automatico al menu locale tra pochi secondi.
+              Ritorno automatico al menu tra pochi secondi.
             </div>
           </div>
         </div>

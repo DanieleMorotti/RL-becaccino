@@ -9,6 +9,8 @@
 * The trump choice is one more action of the same policy: the chooser's hand is encoded
   under each of the 4 candidate trumps and a scalar head scores each candidate.
 
+The hands are played in rollout.py; the habit of busso (`--busso`) is in busso.py.
+
     python -m becaccino.train --run v1 --iters 2000
 """
 from __future__ import annotations
@@ -22,12 +24,14 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from .agents import HeuristicAgent, NNAgent, trump_candidates
+from .agents import HeuristicAgent, NNAgent
 from .arena import play_duplicate
 from .device import pick_device
 from .features import random_side_suits, swap_cards, swap_obs
-from .nets import Actor, Critic, load_checkpoint, save_checkpoint
-from .venv import CRITIC_EXTRA, N_CALLS, OBS_DIM, VecEnv
+from .nets import Actor, Critic, load_checkpoint, read_checkpoint, save_checkpoint
+from .paths import RUNS
+from .rollout import collect, collect_vs
+from .venv import VecEnv
 
 
 def parse_args():
@@ -50,7 +54,7 @@ def parse_args():
                    help="the leader may add a call (busso, volo, striscio); the actor learns when to call")
     p.add_argument("--busso", type=float, default=0.0,
                    help="with --calls: cost in hand points, on the player's own decision, of not using busso as "
-                        "people do (BussoHabit); a habit, not a rule (0 = off)")
+                        "people do (busso.py); a habit, not a rule (0 = off)")
     p.add_argument("--busso-practice", type=float, default=0.25,
                    help="with --busso: share of the hands where every expected busso is said for the leader")
     p.add_argument("--bluff", action="store_true",
@@ -81,296 +85,6 @@ def parse_args():
                    help="fraction of the time spent computing; below 1 the trainer pauses after every "
                         "iteration so the machine stays usable for other work")
     return p.parse_args()
-
-
-@torch.no_grad()
-def lookahead_values(env: VecEnv, rows: torch.Tensor, legal: torch.Tensor, actor: Actor) -> torch.Tensor:
-    """Result of every legal card for the envs in `rows`, on the deal as it really is.
-
-    Each legal card is played and the hand is finished with the network's preferred card in
-    every seat.  Returns [R, 40]: hand points won minus lost by the player to move, 0 for
-    illegal cards.  The real deal is one draw from what the player could be facing, so over
-    many hands these values average to the same quantity the decision-time search estimates
-    from sampled deals, at a small fraction of the cost.
-    """
-    r_idx, cards = legal.nonzero(as_tuple=True)
-    sim = env.select(rows[r_idx])
-    sign = 1.0 - 2.0 * (sim.cur % 2).float()
-    sim.step(cards)
-    while not sim.done:
-        o, _, lg = sim.observe()
-        act = lg.float().argmax(1)
-        free = (lg.sum(1) > 1).nonzero().flatten()
-        if free.numel():
-            act[free] = actor(o[free], lg[free]).argmax(1)
-        sim.step(act)
-    pts = sim.points().float()
-    q = torch.zeros(rows.numel(), 40, device=env.device)
-    q[r_idx, cards] = sign * (pts[:, 0] - pts[:, 1])
-    return q
-
-
-GOOD = 8  # rank index of the 2; the 3 is 9
-BUSSO_TRICKS = 6  # a player with fewer than five cards left is not expected to say busso
-
-
-def busso_spot(env: VecEnv, card: torch.Tensor):
-    """For the leader about to play `card`: ([N] it calls for a busso, [N] a busso would be true).
-
-    Busso says "I keep the 2 or the 3 of this suit: win this trick with your highest card and lead
-    the suit back, so I win the next one". It is true when the leader keeps one of them, and expected
-    when it also leads a card below the ace in the first tricks."""
-    kept = env.hand_mask().clone()
-    kept[env.ar, card] = False
-    good = (kept & (env.CARD_SUIT[None, :] == (card // 10)[:, None]) & (env.CARD_RANK[None, :] >= GOOD)).any(1)
-    return good & (card % 10 < GOOD - 1) & (env.t // 4 < BUSSO_TRICKS), good
-
-
-class BussoHabit:
-    """Teaches busso's meaning as a habit, not as a rule, to the player who says it and to its partner.
-
-    A lapse costs `points` hand points on that player's own decision only (its advantage). It is not
-    part of the team's return: a partner who ignores a busso must not make saying it look bad. The
-    game and its score are unchanged, so a bot still breaks the habit when its cards make that worth more.
-    Lapses: saying busso without keeping the 2 or 3; not saying it where it is expected; not answering
-    with the highest card of the suit when it would take the trick; not leading the suit back after winning.
-    The two lapses of the word are counted against their average over the words for the card led, so they
-    teach what to say with that card and never make the card itself look bad.
-    In a share `practice` of the hands every expected busso is said for the leader, so that partners
-    always have bussos to learn from."""
-
-    def __init__(self, env: VecEnv, points: float, practice: float):
-        self.env, self.pen = env, points / 11.0  # the return of a hand is (points0 - points1) / 11
-        n, d = env.N, env.device
-        self.forced = torch.arange(n, device=d) < round(practice * n)
-        self.owed = torch.full((n,), -1, device=d, dtype=torch.long)  # suit the next leader should lead
-        # expected / said, busso / true, asked / answered, owed / led back
-        self.counts = torch.zeros(8, device=d)
-
-    def _count(self, k, due, ok):
-        self.counts[k] += due.sum()
-        self.counts[k + 1] += (due & ok).sum()
-
-    def call_mask(self, card, mask):
-        """The calls allowed, with busso as the only one where it is said for the leader."""
-        self.spot, self.true = busso_spot(self.env, card)
-        self.said_for = self.forced & self.spot
-        only = torch.arange(N_CALLS, device=mask.device) == 1
-        return torch.where(self.said_for[:, None], only[None, :], mask)
-
-    def lapse(self, t: int, card, call, p_busso):
-        """[N] penalty of this decision; called before the card is played. `p_busso`: the leader's
-        probability of saying busso with this card."""
-        env, pos = self.env, t % 4
-        miss = torch.zeros(env.N, device=env.device)
-        hand = env.hand_mask()
-        if pos == 0:
-            busso, free = call == 1, ~self.said_for
-            self._count(0, self.spot & ~self.forced, busso)
-            self._count(2, busso & free, self.true)
-            said = busso.float() - p_busso  # averages to 0 over the words
-            miss += torch.where(self.spot, -said, torch.where(self.true, torch.zeros_like(said), said)) * free
-            due = (hand & (env.CARD_SUIT[None, :] == self.owed[:, None])).any(1)  # owed = -1 matches no card
-            back = card // 10 == self.owed
-            self._count(6, due, back)
-            miss += (due & ~back).float()
-        elif pos == 2:
-            self.busso, self.partner, self.suit = env.cur_call == 1, env.cur.clone(), env.lead_suit.clone()
-            in_suit = hand & (env.CARD_SUIT[None, :] == env.lead_suit[:, None])
-            high, best = torch.where(in_suit, env.CARD_RANK[None, :], -1).max(1).values, env.best_card
-            due = self.busso & (best // 10 == env.lead_suit) & (high > best % 10)
-            top = card % 10 == high  # in the led suit: a player who holds it must follow
-            self._count(4, due, top)
-            miss += (due & ~top).float()
-        return self.pen * miss
-
-    def after_step(self, t: int):
-        if t % 4 == 3:
-            won = self.busso & (self.env.cur == self.partner)
-            self.owed = torch.where(won, self.suit, torch.full_like(self.suit, -1))
-
-    def stats(self):
-        c = self.counts.tolist()
-        return {k: c[2 * i + 1] / max(c[2 * i], 1.0)
-                for i, k in enumerate(("busso_said", "busso_true", "busso_answer", "busso_lead_back"))}
-
-
-@torch.no_grad()
-def collect(env: VecEnv, actor: Actor, critic: Critic, lam: float, cf: float = 0.0, busso: float = 0.0,
-            practice: float = 0.0):
-    n, dev = env.N, env.device
-    env.reset()
-    habit = BussoHabit(env, busso, practice) if busso > 0 else None
-    lapse_b = torch.zeros(40, n, device=dev)  # cost of the busso lapses, on the decision itself
-
-    # ---- trump choice
-    cand_actor, cand_obs, cand_extra = trump_candidates(env)
-    t_logits = actor.trump_logits(cand_actor)
-    t_probs = t_logits.softmax(-1)
-    t_action = torch.multinomial(t_probs, 1, generator=env.gen).squeeze(1)
-    t_logp = t_logits.log_softmax(-1).gather(1, t_action[:, None]).squeeze(1)
-    cand_v = critic(cand_obs.view(n * 4, -1), cand_extra.view(n * 4, -1)).view(n, 4)
-    chooser_sign = 1.0 - 2.0 * (env.cur % 2).float()
-    baseline0 = chooser_sign * (t_probs * cand_v).sum(-1)  # team-0 frame, action independent
-    env.choose_trump(t_action)
-
-    # ---- card play
-    obs_b = torch.empty(40, n, OBS_DIM, device=dev)
-    extra_b = torch.empty(40, n, CRITIC_EXTRA, device=dev)
-    legal_b = torch.empty(40, n, 40, device=dev, dtype=torch.bool)
-    act_b = torch.empty(40, n, device=dev, dtype=torch.long)
-    call_b = torch.zeros(40, n, device=dev, dtype=torch.long)
-    cmask_b = torch.zeros(40, n, N_CALLS, device=dev, dtype=torch.bool)
-    cmask_b[..., 0] = True
-    logp_b = torch.empty(40, n, device=dev)
-    v0_b = torch.empty(41, n, device=dev)  # critic value in the team-0 frame
-    sign_b = torch.empty(40, n, device=dev)
-    rew_b = torch.empty(40, n, device=dev)
-    v0_b[40] = 0.0
-    cf_idx, cf_q, cf_p0 = [], [], []
-    cf_pick = torch.rand(40, n, generator=env.gen, device=dev) < cf / 40.0 if cf > 0 else None
-    for t in range(40):
-        obs, extra, legal = env.observe()
-        h = actor.hidden(obs)
-        logits = actor.card_logits(h, legal)
-        logp_all = logits.log_softmax(-1)
-        action = torch.multinomial(logp_all.exp(), 1, generator=env.gen).squeeze(1)
-        call_logp = torch.zeros(n, device=dev)
-        if actor.calls and t % 4 == 0:
-            cmask_b[t] = env.call_mask(action)
-            if habit is not None:
-                cmask_b[t] = habit.call_mask(action, cmask_b[t])
-            c_logp_all = actor.call_logits(h, action, cmask_b[t]).log_softmax(-1)
-            call_b[t] = torch.multinomial(c_logp_all.exp(), 1, generator=env.gen).squeeze(1)
-            call_logp = c_logp_all.gather(1, call_b[t][:, None]).squeeze(1)
-        if cf_pick is not None:
-            rows = (cf_pick[t] & (legal.sum(1) > 1)).nonzero().flatten()
-            if rows.numel():
-                cf_idx.append(t * n + rows)
-                cf_q.append(lookahead_values(env, rows, legal[rows], actor))
-                cf_p0.append(logp_all[rows].exp())
-        sign = 1.0 - 2.0 * (env.cur % 2).float()
-        obs_b[t], extra_b[t], legal_b[t], act_b[t] = obs, extra, legal, action
-        logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1) + call_logp
-        v0_b[t] = sign * critic(obs, extra)
-        sign_b[t] = sign
-        if habit is not None:
-            p_busso = c_logp_all[:, 1].exp() if t % 4 == 0 else None
-            lapse_b[t] = habit.lapse(t, action, call_b[t], p_busso)
-        rew_b[t] = env.step(action, call_b[t]).float() / 33.0
-        if habit is not None:
-            habit.after_step(t)
-    pts = env.points().float()
-    units = env.units.float()
-    # make the total return exactly (points0 - points1) / 11
-    rew_b[39] += (pts[:, 0] - pts[:, 1]) / 11.0 - (units[:, 0] - units[:, 1]) / 33.0
-
-    # ---- GAE(lambda), gamma = 1, in the team-0 frame (zero-sum between the two teams)
-    adv0 = torch.empty(40, n, device=dev)
-    last = torch.zeros(n, device=dev)
-    for t in reversed(range(40)):
-        delta = rew_b[t] + v0_b[t + 1] - v0_b[t]
-        last = delta + lam * last
-        adv0[t] = last
-    ret = sign_b * (adv0 + v0_b[:40])   # value target in the actor's frame
-    adv = sign_b * adv0 - lapse_b
-    t_adv = chooser_sign * ((v0_b[0] - baseline0) + lam * adv0[0])
-
-    flat = lambda x: x.reshape(40 * n, *x.shape[2:])  # noqa: E731
-    batch = {
-        "obs": flat(obs_b), "extra": flat(extra_b), "legal": flat(legal_b), "action": flat(act_b),
-        "call": flat(call_b), "cmask": flat(cmask_b),
-        "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(sign_b * v0_b[:40]),
-        "t_obs": cand_actor, "t_action": t_action, "t_logp": t_logp, "t_adv": t_adv,
-    }
-    if cf_idx:
-        batch["cf_idx"], batch["cf_q"], batch["cf_p0"] = torch.cat(cf_idx), torch.cat(cf_q), torch.cat(cf_p0)
-    stats = {"points0": pts[:, 0].mean().item(), "chooser_points": (pts[:, 0] * (chooser_sign > 0) + pts[:, 1] * (chooser_sign < 0)).mean().item()}
-    if actor.calls:  # share of leads with each call
-        leads = call_b[0::4]
-        for c, name in enumerate(("busso", "volo", "striscio"), start=1):
-            stats[f"call_{name}"] = (leads == c).float().mean().item()
-    if habit is not None:
-        stats.update(habit.stats())
-    return batch, stats
-
-
-@torch.no_grad()
-def collect_vs(env: VecEnv, actor: Actor, critic: Critic, lam: float, opponent: NNAgent):
-    """Hands where one team is the learner and the other the fixed `opponent` (alternating by row).
-
-    Only the learner's decisions enter the batch. Advantages run over the learner's own
-    decisions, in its frame, with the points of the moves in between added to the next step."""
-    n, dev = env.N, env.device
-    env.reset()
-    lteam = torch.arange(n, device=dev) % 2
-    lsign = 1.0 - 2.0 * lteam.float()                  # team-0 points -> learner's points
-
-    # ---- trump choice: the learner learns it only where it is the chooser
-    cand_actor, cand_obs, cand_extra = trump_candidates(env)
-    t_logits = actor.trump_logits(cand_actor)
-    t_probs = t_logits.softmax(-1)
-    t_sampled = torch.multinomial(t_probs, 1, generator=env.gen).squeeze(1)
-    l_choose = (env.cur % 2) == lteam
-    t_action = torch.where(l_choose, t_sampled, opponent.choose_trump(env))
-    t_logp = t_logits.log_softmax(-1).gather(1, t_action[:, None]).squeeze(1)
-    cand_v = critic(cand_obs.view(n * 4, -1), cand_extra.view(n * 4, -1)).view(n, 4)
-    baseline = (t_probs * cand_v).sum(-1)              # chooser's frame
-    env.choose_trump(t_action)
-
-    obs_b = torch.empty(40, n, OBS_DIM, device=dev)
-    extra_b = torch.empty(40, n, CRITIC_EXTRA, device=dev)
-    legal_b = torch.empty(40, n, 40, device=dev, dtype=torch.bool)
-    act_b = torch.empty(40, n, device=dev, dtype=torch.long)
-    logp_b = torch.empty(40, n, device=dev)
-    v_b = torch.zeros(40, n, device=dev)               # critic value in the learner's frame, learner steps only
-    mine_b = torch.empty(40, n, device=dev, dtype=torch.bool)
-    rew_b = torch.empty(40, n, device=dev)             # learner's reward
-    for t in range(40):
-        obs, extra, legal = env.observe()
-        mine = (env.cur % 2) == lteam
-        logits = actor(obs, legal)
-        logp_all = logits.log_softmax(-1)
-        sampled = torch.multinomial(logp_all.exp(), 1, generator=env.gen).squeeze(1)
-        action = torch.where(mine, sampled, opponent.act(env, obs, legal))
-        obs_b[t], extra_b[t], legal_b[t], act_b[t], mine_b[t] = obs, extra, legal, action, mine
-        logp_b[t] = logp_all.gather(1, action[:, None]).squeeze(1)
-        v_b[t] = torch.where(mine, critic(obs, extra), torch.zeros_like(v_b[t]))
-        rew_b[t] = lsign * env.step(action).float() / 33.0
-    pts = env.points().float()
-    units = env.units.float()
-    rew_b[39] += lsign * ((pts[:, 0] - pts[:, 1]) / 11.0 - (units[:, 0] - units[:, 1]) / 33.0)
-
-    # ---- GAE(lambda), gamma = 1, over the learner's decisions only
-    adv = torch.zeros(40, n, device=dev)
-    last = torch.zeros(n, device=dev)
-    next_v = torch.zeros(n, device=dev)
-    acc = torch.zeros(n, device=dev)
-    for t in reversed(range(40)):
-        acc = acc + rew_b[t]
-        m = mine_b[t]
-        delta = acc + next_v - v_b[t]
-        new_last = delta + lam * last
-        adv[t] = torch.where(m, new_last, adv[t])
-        last = torch.where(m, new_last, last)
-        next_v = torch.where(m, v_b[t], next_v)
-        acc = torch.where(m, torch.zeros_like(acc), acc)
-    # the first card is the chooser's: for the learner as chooser it is its own first decision
-    t_adv = (v_b[0] - baseline) + lam * adv[0]
-
-    keep = mine_b.reshape(-1)
-    flat = lambda x: x.reshape(40 * n, *x.shape[2:])[keep]  # noqa: E731
-    ret = adv + v_b
-    batch = {
-        "obs": flat(obs_b), "extra": flat(extra_b), "legal": flat(legal_b), "action": flat(act_b),
-        "call": flat(torch.zeros_like(act_b)), "cmask": flat(torch.zeros(40, n, N_CALLS, device=dev, dtype=torch.bool)) | (torch.arange(N_CALLS, device=dev) == 0),
-        "logp": flat(logp_b), "adv": flat(adv), "ret": flat(ret), "value": flat(v_b),
-        "t_obs": cand_actor[l_choose], "t_action": t_action[l_choose], "t_logp": t_logp[l_choose],
-        "t_adv": t_adv[l_choose],
-    }
-    l_pts = torch.where(lteam == 0, pts[:, 0] - pts[:, 1], pts[:, 1] - pts[:, 0])
-    stats = {"learner_margin": l_pts.mean().item()}
-    return batch, stats
 
 
 def ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef):
@@ -481,11 +195,12 @@ def main():
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     dev = pick_device(args.device)
-    run_dir = Path(__file__).resolve().parents[1] / "runs" / args.run
+    run_dir = RUNS / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
 
-    payload = torch.load(args.resume or args.init, map_location=dev, weights_only=False) if (args.resume or args.init) else None
+    start = args.resume or args.init
+    payload = read_checkpoint(start, dev) if start else None
     # a resumed run keeps the shape and inputs of its checkpoint
     if args.resume:
         actor, critic = Actor(**payload["actor_cfg"]), Critic(**payload["critic_cfg"])
@@ -493,6 +208,8 @@ def main():
         actor = Actor(args.width, args.blocks, read=args.read, calls=args.calls)
         critic = Critic(args.critic_width or args.width, args.critic_blocks or args.blocks, calls=args.calls)
     actor, critic = actor.to(dev), critic.to(dev)
+    if args.busso > 0 and not actor.calls:
+        raise SystemExit("--busso needs a network with calls (--calls)")
     start_iter = 0
     if payload is not None:
         actor.load_state_dict(payload["actor"], strict=False)
@@ -528,8 +245,7 @@ def main():
         if opponent is not None:
             batch, stats = collect_vs(env, actor, critic, args.lam, opponent)
         else:
-            batch, stats = collect(env, actor, critic, args.lam, args.cf, args.busso if args.calls else 0.0,
-                                   args.busso_practice)
+            batch, stats = collect(env, actor, critic, args.lam, args.cf, args.busso, args.busso_practice)
         actor.train(); critic.train()
         logs = ppo_update(batch, actor, critic, opt_a, opt_c, args, ent_coef)
         del batch
@@ -550,7 +266,8 @@ def main():
                 row["vs_rival_se"] = res["se"]
                 line += f" | vs {Path(args.eval_vs).parent.name}/{Path(args.eval_vs).stem} {res['margin']:+.2f} ± {1.96 * res['se']:.2f}"
             if "busso_answer" in stats:
-                line += f" | busso said {stats['busso_said']:.0%}, true {stats['busso_true']:.0%}, answered {stats['busso_answer']:.0%}, led back {stats['busso_lead_back']:.0%}"
+                line += (f" | busso said {stats['busso_said']:.0%}, true {stats['busso_true']:.0%}, "
+                         f"answered {stats['busso_answer']:.0%}, led back {stats['busso_lead_back']:.0%}")
             print(line, flush=True)
         with open(log_path, "a") as f:
             f.write(json.dumps(row) + "\n")

@@ -1,17 +1,17 @@
 """Head-to-head evaluation on duplicate deals.
 
-    python -m becaccino.evaluate --x runs/v1/latest.pt --y heuristic --deals 5000
+    python -m becaccino.evaluate --x weights/becaccino_k2.safetensors --y heuristic --deals 5000
+    python -m becaccino.evaluate --x weights/becaccino_k2.safetensors --y ts:500 --deals 200
     python -m becaccino.evaluate --x runs/v1/latest.pt:search:k=64 --y runs/v1/latest.pt --deals 500
-    python -m becaccino.evaluate --x runs/v1/latest.pt --y ts:500 --deals 200
 
-Agent specs:
-    random | heuristic | ts[:iterations]              (ts = the repo's current TypeScript bot)
-    <checkpoint.pt>                                    greedy policy network
-    <checkpoint.pt>:sample                             policy network, sampling
-    <checkpoint.pt>:qsearch:q=<oracle_q.pt>[,k=..,pool=..,z=..,beta=..]  same search, learned per-card values instead of play-outs
-    SPEC_A+SPEC_B                                      a team of two different players (A in seat 0/1, B in seat 2/3)
-    <checkpoint.pt>:search[:k=128,pool=2048,z=2,beta=1,margin=0,proposal=belief|uniform,trump=net|critic,trust=0|1,callbias=0]  network + search (trump: network head by default;
-                                                       callbias > 0: fewer calls)
+Agent specs (NET = a .safetensors or .pt file):
+    random | heuristic
+    ts[:simulations]        the original app's MCTS bot
+    NET                     the network's most likely move
+    NET:sample              the network, sampling its moves
+    NET:search[:OPTIONS]    network + search, OPTIONS as in k=128,pool=2048,z=2 (all of them: SEARCH_OPTIONS)
+    NET:qsearch:q=FILE[,OPTIONS]  the search with learned per-card values instead of play-outs (experiments/oracle_q.py)
+    SPEC+SPEC               a team of two different players (the first in seat 0/1, the second in seat 2/3)
 """
 from __future__ import annotations
 
@@ -26,6 +26,29 @@ from .device import pick_device
 from .nets import load_checkpoint
 
 
+# option of a search spec -> (argument of SearchAgent, how to read its value)
+SEARCH_OPTIONS = {
+    "k": ("worlds", int),            # deals played out for every card
+    "pool": ("pool", int),           # deals sampled and weighted to pick them from
+    "z": ("z", float),               # standard errors another card must be better by
+    "margin": ("margin", float),     # hand points another card must be better by, on top of that
+    "beta": ("beta", float),         # weight of the evidence in the others' play
+    "gamma": ("gamma", float),
+    "proposal": ("proposal", str),   # belief | uniform
+    "trust": ("trust", lambda v: v == "1"),
+    "trump": ("critic_trump", lambda v: v == "critic"),  # net | critic
+    "callbias": ("call_bias", float),
+    "batch": ("max_batch", int),
+}
+
+
+def search_options(items: dict) -> dict:
+    unknown = set(items) - set(SEARCH_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown search options {sorted(unknown)}; known: {', '.join(SEARCH_OPTIONS)}")
+    return {SEARCH_OPTIONS[k][0]: SEARCH_OPTIONS[k][1](v) for k, v in items.items()}
+
+
 def make_agent(spec: str, device, workers: int = 8):
     if "+" in spec:
         first, second = spec.split("+", 1)
@@ -34,31 +57,22 @@ def make_agent(spec: str, device, workers: int = 8):
         return RandomAgent()
     if spec == "heuristic":
         return HeuristicAgent()
-    if spec.startswith("ts"):
+    path, mode, options = (spec.split(":") + ["", ""])[:3]
+    if path == "ts":
         from .bridge import TSBotAgent
-        parts = spec.split(":")
-        return TSBotAgent(workers=workers, settings={"iterations": int(parts[1])} if len(parts) > 1 else None)
-    parts = spec.split(":")
-    path, mode = parts[0], (parts[1] if len(parts) > 1 else "greedy")
+        return TSBotAgent(workers=workers, settings={"iterations": int(mode)} if mode else None)
+    if mode in ("", "sample"):
+        return NNAgent(load_checkpoint(path, device), greedy=mode == "", name=path)
+    items = dict(item.split("=") for item in options.split(",") if item)
+    actor, critic = load_checkpoint(path, device, with_critic=True)
     if mode == "search":
         from .search import SearchAgent
-        actor, critic = load_checkpoint(path, device, with_critic=True)
-        kw = dict(item.split("=") for item in parts[2].split(",")) if len(parts) > 2 else {}
-        return SearchAgent(actor, critic, critic_trump=kw.get("trump", "net") == "critic",
-                           call_bias=float(kw.get("callbias", 0.0)),
-                           worlds=int(kw.get("k", 128)), beta=float(kw.get("beta", 1.0)),
-                           margin=float(kw.get("margin", 0.0)), z=float(kw.get("z", 2.0)),
-                           proposal=kw.get("proposal", "belief"), gamma=float(kw.get("gamma", 1.0)),
-                           pool=int(kw["pool"]) if "pool" in kw else None, trust=kw.get("trust") == "1",
-                           max_batch=int(kw.get("batch", 32768)))
-    if mode == "qsearch":  # search with learned per-card values instead of play-outs (B3)
-        from .oracle_q import QSearchAgent, load_oracle_q
-        actor, critic = load_checkpoint(path, device, with_critic=True)
-        kw = dict(item.split("=") for item in parts[2].split(","))
-        return QSearchAgent(actor, critic, load_oracle_q(kw["q"], device), worlds=int(kw.get("k", 128)),
-                            beta=float(kw.get("beta", 1.0)), z=float(kw.get("z", 2.0)),
-                            pool=int(kw["pool"]) if "pool" in kw else None, trust=kw.get("trust") == "1")
-    return NNAgent(load_checkpoint(path, device), greedy=(mode != "sample"), name=path)
+        return SearchAgent(actor, critic, **search_options(items))
+    if mode == "qsearch":
+        from .experiments.oracle_q import QSearchAgent, load_oracle_q
+        net = load_oracle_q(items.pop("q"), device)
+        return QSearchAgent(actor, critic, net, **search_options(items))
+    raise ValueError(f"unknown agent {spec!r}")
 
 
 def main():

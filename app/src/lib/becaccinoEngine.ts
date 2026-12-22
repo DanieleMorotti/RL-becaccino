@@ -440,13 +440,6 @@ export function startNextHand(match: LocalMatchSnapshot) {
   return next;
 }
 
-export function getVisibleHands(match: LocalMatchSnapshot) {
-  return match.players.map((player) => ({
-    ...player,
-    hand: [...player.hand].sort((a, b) => a.localeCompare(b)),
-  }));
-}
-
 export function getTeamUnits(match: LocalMatchSnapshot, team: Team) {
   return team === "A" ? match.room.handTeamA : match.room.handTeamB;
 }

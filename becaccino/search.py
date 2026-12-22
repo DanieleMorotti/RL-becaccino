@@ -94,7 +94,7 @@ class SearchAgent:
         self.actor, self.critic = actor, critic
         # call_bias: added to the "none" logit of the network's calls (higher = fewer calls)
         self.call_bias = call_bias
-        self.calls = getattr(actor, "calls", False)
+        self.calls = actor.calls
         # critic_trump: choose the trump with the critic over random deals instead of the network's
         # trump head (measured slightly worse with E4: -0.015 +- 0.008 over 32,000 deals)
         self.critic_trump = critic_trump
@@ -106,8 +106,8 @@ class SearchAgent:
         self.proposal, self.gamma = proposal, gamma
         self.max_batch = max_batch
         self.name = name
-        self.debug = False
-        self.cheat = False
+        self.debug = False  # check that every replay lands on the real public state
+        self.cheat = False  # diagnostic: every sampled deal is the true one
         self.stats = {"decisions": 0, "changed": 0, "ess": 0.0, "dead": 0.0}
 
     # ----------------------------------------------------------------- trump
@@ -144,9 +144,7 @@ class SearchAgent:
         if not self.calls:
             return torch.zeros_like(card)
         h = self.actor.hidden(obs) if h is None else h
-        lg = self.actor.call_logits(h, card, env.call_mask(card)).clone()
-        lg[:, 0] += self.call_bias
-        return lg.argmax(1)
+        return self.actor.choose_call(h, card, env.call_mask(card), self.call_bias)
 
     @torch.no_grad()
     def call(self, env: VecEnv, obs, card, mask=None):

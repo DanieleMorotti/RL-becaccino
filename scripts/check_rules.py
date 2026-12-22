@@ -4,13 +4,15 @@ turn order, legal moves, trick winners and scores are identical.
     npx tsx bridge/gen_games.ts 2000 > games.jsonl
     python scripts/check_rules.py games.jsonl
 """
+import argparse
 import json
 import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from becaccino.venv import SUITS, VecEnv, card_id, card_name  # noqa: E402
 
 
@@ -18,7 +20,7 @@ def ts_to_seat(i: int) -> int:
     return (-i) % 4
 
 
-def main(path: str, device: str = "cpu"):
+def main(path: str, device: str):
     raw = Path(path).read_bytes()  # Windows PowerShell 5 redirects with ">" as UTF-16
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
     games = [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -64,4 +66,8 @@ def main(path: str, device: str = "cpu"):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "cpu")
+    p = argparse.ArgumentParser()
+    p.add_argument("games", help="hands written by bridge/gen_games.ts")
+    p.add_argument("--device", default="cpu")
+    args = p.parse_args()
+    main(args.games, args.device)

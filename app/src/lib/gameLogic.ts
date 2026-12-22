@@ -1,5 +1,3 @@
-export const MAX_PLAYERS = 4;
-export const ROOM_CODE_LENGTH = 6;
 export const POINT_UNIT = 3; // 1 punto = 3 unita (terzi di punto)
 
 export const SUITS = [
@@ -114,27 +112,4 @@ export function compareCards(a: string, b: string, leadSuit: string, briscolaSui
 
 export function pointsFromUnits(units: number) {
   return Math.floor(units / POINT_UNIT);
-}
-
-export function generateRoomCode() {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let code = "";
-  for (let i = 0; i < ROOM_CODE_LENGTH; i += 1) {
-    code += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
-  return code;
-}
-
-export function countTeams(players: any[]) {
-  return players.reduce(
-    (acc: any, player: any) => {
-      if (player.team === "A") {
-        acc.A += 1;
-      } else if (player.team === "B") {
-        acc.B += 1;
-      }
-      return acc;
-    },
-    { A: 0, B: 0 }
-  );
 }

@@ -130,10 +130,13 @@ class PairAgent:
 
 
 class NNAgent:
-    def __init__(self, actor, greedy: bool = True, name: str = "nn"):
+    """A network alone. `call_bias`: added to its "no call" logit when it leads (higher: fewer calls)."""
+
+    def __init__(self, actor, greedy: bool = True, name: str = "nn", call_bias: float = 0.0):
         self.actor = actor
         self.greedy = greedy
         self.name = name
+        self.call_bias = call_bias
 
     @torch.no_grad()
     def choose_trump(self, env: VecEnv, mask=None):
@@ -154,7 +157,9 @@ class NNAgent:
     def call(self, env, obs, card, mask=None):
         if not self.actor.calls:
             return torch.zeros_like(card)
-        logits = self.actor.call_logits(self.actor.hidden(obs), card, env.call_mask(card))
+        h, mask = self.actor.hidden(obs), env.call_mask(card)
         if self.greedy:
-            return logits.argmax(1)
+            return self.actor.choose_call(h, card, mask, self.call_bias)
+        logits = self.actor.call_logits(h, card, mask)
+        logits[:, 0] += self.call_bias
         return torch.multinomial(logits.softmax(-1), 1, generator=env.gen).squeeze(1)

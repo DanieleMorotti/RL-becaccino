@@ -1,7 +1,7 @@
-// Bot driven by the policy network trained in rl/ (self-play PPO).
-// The weights come from `scripts/export_web.py` (web/becaccino-rl.bin).
-// The observation built here must stay identical to `VecEnv.observe` in rl/becaccino/venv.py;
-// `rl/scripts/check_web_export.py` verifies that both sides pick the same cards and calls.
+// Bot driven by the policy network (self-play PPO), run directly here: no inference library is needed.
+// The weights come from scripts/export_web.py.
+// The observation built here must stay identical to `VecEnv.observe` in becaccino/venv.py;
+// scripts/check_web_export.py verifies that both sides pick the same cards and calls.
 import { LocalMatchSnapshot, TableEntry, getCurrentHandHistory, getPlayer } from "../app/src/lib/becaccinoEngine";
 import { parseCard } from "../app/src/lib/gameLogic";
 import type { BotDecision } from "../app/src/lib/bot/becaccinoBot";
@@ -24,7 +24,7 @@ const READ_DIM = 7 * 12 + 2 * 3 * 40;
 
 /**
  * Read features of the other players, worked out from the observation; identical to
- * `read_features` in rl/becaccino/features.py (checked by rl/scripts/check_web_export.py).
+ * `read_features` in becaccino/features.py (checked by scripts/check_web_export.py).
  * Layout: 6 counts x 3 players x 4 suits (played, led, led high, discarded, points thrown on the
  * partner's trick, points given to the opponents), ceiling rank x 3 x 4, then per player and card
  * "excluded by a void" and "above the ceiling".
@@ -103,13 +103,11 @@ export function readFeatures(obs: Float32Array): Float32Array {
   return out;
 }
 
+/** A tensor in the header of a .safetensors file; offsets in bytes from the end of the header. */
 interface TensorInfo {
-  name: string;
+  dtype: string;
   shape: number[];
-  offset: number;
-  length: number;
-  dtype?: "f16" | "i8"; // BRL2 only
-  scaleOffset?: number; // BRL2 int8 matrices: byte offset of the per-row float16 scales
+  data_offsets: [number, number];
 }
 
 function halfToFloat(h: number) {
@@ -144,40 +142,41 @@ export class RlModel {
   private read: boolean; // the network also takes the read features
   readonly calls: boolean; // the network reads the calls and has a call head
 
+  /** `buffer`: a .safetensors file written by scripts/export_web.py (its layout is described there). */
   constructor(buffer: ArrayBuffer) {
     const view = new DataView(buffer);
-    const magic = String.fromCharCode(...new Uint8Array(buffer, 0, 4));
-    if (magic !== "BRL1" && magic !== "BRL2") {
-      throw new Error("File del modello RL non valido.");
-    }
-    const headerLength = view.getUint32(4, true);
-    const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, headerLength)));
-    this.blocks = header.blocks;
-    this.width = header.width;
-    this.read = Boolean(header.read);
-    this.calls = Boolean(header.calls);
-    const dataStart = 8 + headerLength;
-    for (const info of header.tensors as TensorInfo[]) {
-      const values = new Float32Array(info.length);
-      if (magic === "BRL1") {
-        // float16 everywhere, offsets counted in float16 values
-        for (let i = 0; i < info.length; i += 1) {
-          values[i] = halfToFloat(view.getUint16(dataStart + 2 * (info.offset + i), true));
-        }
-      } else if (info.dtype === "i8") {
-        // int8 matrix, one float16 scale per output row; offsets in bytes
-        const cols = info.length / info.shape[0];
-        const q = new Int8Array(buffer, dataStart + info.offset, info.length);
-        for (let r = 0; r < info.shape[0]; r += 1) {
-          const scale = halfToFloat(view.getUint16(dataStart + (info.scaleOffset ?? 0) + 2 * r, true));
-          for (let c = 0; c < cols; c += 1) values[r * cols + c] = q[r * cols + c] * scale;
-        }
-      } else {
-        for (let i = 0; i < info.length; i += 1) {
-          values[i] = halfToFloat(view.getUint16(dataStart + info.offset + 2 * i, true));
-        }
+    // the file starts with the header's length (uint64; the high half is 0) and the header, in JSON
+    const dataStart = buffer.byteLength > 8 ? 8 + view.getUint32(0, true) : Infinity;
+    if (dataStart > buffer.byteLength) throw new Error("File del modello RL non valido.");
+    const { __metadata__: metadata, ...tensors } = JSON.parse(
+      new TextDecoder().decode(new Uint8Array(buffer, 8, dataStart - 8))
+    ) as { __metadata__: { config: string } } & Record<string, TensorInfo>;
+    const config = JSON.parse(metadata.config);
+    this.blocks = config.blocks;
+    this.width = config.width;
+    this.read = Boolean(config.read);
+    this.calls = Boolean(config.calls);
+
+    const float16 = (name: string) => {
+      const [start, end] = tensors[name].data_offsets;
+      return Float32Array.from({ length: (end - start) / 2 }, (_, i) =>
+        halfToFloat(view.getUint16(dataStart + start + 2 * i, true))
+      );
+    };
+    for (const [name, { dtype, shape, data_offsets: [start, end] }] of Object.entries(tensors)) {
+      if (name.endsWith(".scale")) continue;
+      if (dtype === "F16") {
+        this.tensors.set(name, float16(name));
+        continue;
       }
-      this.tensors.set(info.name, values);
+      const q = new Int8Array(buffer, dataStart + start, end - start);
+      const scale = float16(`${name}.scale`);
+      const [rows, cols] = shape;
+      const values = new Float32Array(q.length);
+      for (let r = 0; r < rows; r += 1) {
+        for (let c = 0; c < cols; c += 1) values[r * cols + c] = q[r * cols + c] * scale[r];
+      }
+      this.tensors.set(name, values);
     }
   }
 
@@ -284,22 +283,40 @@ export class RlModel {
   }
 }
 
+const HUB = "https://huggingface.co/";
+
+/** The weights file. A published file is kept in the browser's cache for later visits: a new network
+ * gets a new file name, so the copy is never out of date. */
+async function fetchWeights(url: string): Promise<ArrayBuffer> {
+  const cache = url.startsWith("https://") ? await caches.open("becaccino-weights").catch(() => null) : null;
+  const saved = await cache?.match(url);
+  if (saved) return saved.arrayBuffer();
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Modello RL non trovato (${response.status}).`);
+  await cache?.put(url, response.clone()).catch(() => {}); // no room: just not kept
+  if (url.startsWith(HUB)) {
+    // Hugging Face counts the downloads of a model by the requests for its config.json (becaccino/paths.py)
+    fetch(url.replace(/[^/]+$/, "config.json"), { method: "HEAD" }).catch(() => {});
+  }
+  return response.arrayBuffer();
+}
+
 let modelPromise: Promise<RlModel> | null = null;
 
-/** Downloads the weights once (about 2.3 MB in int8) and keeps the model in memory. */
-export function loadRlModel(url: string): Promise<RlModel> {
-  if (!modelPromise) {
-    modelPromise = fetch(url)
-      .then((response) => {
-        if (!response.ok) throw new Error(`Modello RL non trovato (${response.status}).`);
-        return response.arrayBuffer();
-      })
-      .then((buffer) => new RlModel(buffer))
-      .catch((error) => {
-        modelPromise = null;
-        throw error;
-      });
-  }
+/** The network from the first of `urls` that has it, loaded once (about 2.3 MB) and kept in memory. */
+export function loadRlModel(urls: string[]): Promise<RlModel> {
+  modelPromise ??= (async () => {
+    let failure: unknown;
+    for (const url of urls) {
+      try {
+        return new RlModel(await fetchWeights(url));
+      } catch (error) {
+        failure = error;
+      }
+    }
+    modelPromise = null; // a later call tries again
+    throw failure;
+  })();
   return modelPromise;
 }
 

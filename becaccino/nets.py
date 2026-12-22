@@ -1,10 +1,13 @@
 """Actor (acts on its own information set only) and oracle critic (sees all four hands)."""
 from __future__ import annotations
 
+import json
+
 import torch
 import torch.nn as nn
 
 from .features import READ_DIM, read_features
+from .paths import fetch
 from .venv import ACTOR_DIM, CALL_DIM, CRITIC_EXTRA, N_CALLS
 
 NEG = -1e9
@@ -79,7 +82,7 @@ class Actor(nn.Module):
     def policy_and_belief(self, obs: torch.Tensor, legal: torch.Tensor, with_hidden: bool = False):
         """Masked card logits [B, 40] and belief logits [B, 40, 3] over (next, partner, previous)."""
         h = self.hidden(obs)
-        logits = self.card_head(h).float().masked_fill(~legal, NEG)
+        logits = self.card_logits(h, legal)
         out = (logits, self.belief_head(h).float().view(-1, 40, 3))
         return out + (h,) if with_hidden else out
 
@@ -93,6 +96,12 @@ class Actor(nn.Module):
         else:
             mask = mask & (torch.arange(N_CALLS, device=h.device) == 0)
         return logits.masked_fill(~mask, NEG)
+
+    def choose_call(self, h: torch.Tensor, card: torch.Tensor, mask: torch.Tensor, bias: float = 0.0) -> torch.Tensor:
+        """The most likely allowed call for the chosen `card`; `bias` is added to "none" (higher: fewer calls)."""
+        logits = self.call_logits(h, card, mask)
+        logits[:, 0] += bias
+        return logits.argmax(1)
 
     def trump_logits(self, cand_obs: torch.Tensor) -> torch.Tensor:
         """cand_obs [B, 4, D]: the chooser's observation under each candidate trump -> [B, 4]."""
@@ -127,10 +136,35 @@ def save_checkpoint(path, actor: Actor, critic: Critic | None = None, optim: dic
     torch.save(payload, path)
 
 
+def export_checkpoint(payload: dict, path):
+    """Writes the networks of a checkpoint (not the optimizers) as .safetensors, the published format."""
+    from safetensors.torch import save_file
+
+    tensors = {f"{net}.{name}": value.contiguous() for net in ("actor", "critic") for name, value in payload[net].items()}
+    save_file(tensors, path, metadata={k: json.dumps(payload[k]) for k in ("actor_cfg", "critic_cfg", "meta")})
+
+
+def read_checkpoint(path, device="cpu") -> dict:
+    """The contents of a training checkpoint (.pt) or of published weights (.safetensors, downloaded if missing)."""
+    path = fetch(path)
+    if path.suffix != ".safetensors":
+        return torch.load(path, map_location=device, weights_only=True)
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device=str(device)) as f:
+        payload = {k: json.loads(v) for k, v in f.metadata().items() if k in ("actor_cfg", "critic_cfg", "meta")}
+        payload.update(actor={}, critic={})
+        for key in f.keys():
+            net, name = key.split(".", 1)
+            payload[net][name] = f.get_tensor(key)
+    return payload
+
+
 def load_checkpoint(path, device="cpu", with_critic: bool = False):
-    payload = torch.load(path, map_location=device, weights_only=False)
+    """The actor, or (actor, critic), of a checkpoint, ready to play."""
+    payload = read_checkpoint(path, device)
     actor = Actor(**payload["actor_cfg"]).to(device)
-    actor.load_state_dict(payload["actor"], strict=False)
+    actor.load_state_dict(payload["actor"])
     actor.eval()
     if not with_critic:
         return actor

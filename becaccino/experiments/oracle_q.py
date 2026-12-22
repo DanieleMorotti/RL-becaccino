@@ -11,7 +11,7 @@ of one play-out per legal card.  This script trains it and measures how close it
 exact values, on held-out positions and in play (a player that uses it on the true deal; it
 sees the hidden hands, so it is a diagnostic, not an agent).
 
-    python -m becaccino.oracle_q --base runs/v2/ckpt_01200.pt --run b3_oracle_q --iters 120
+    python -m becaccino.experiments.oracle_q --base runs/v2/ckpt_01200.pt --run b3_oracle_q --iters 120
 """
 from __future__ import annotations
 
@@ -19,18 +19,18 @@ import argparse
 import json
 import math
 import time
-from pathlib import Path
 
 import torch
 import torch.nn as nn
 
-from .agents import NNAgent, trump_candidates
-from .arena import play_duplicate
-from .device import pick_device
-from .nets import Trunk, load_checkpoint
-from .search import SearchAgent
-from .train import lookahead_values
-from .venv import ACTOR_DIM, CRITIC_EXTRA, VecEnv
+from ..agents import NNAgent, trump_candidates
+from ..arena import play_duplicate
+from ..device import pick_device
+from ..nets import Trunk, load_checkpoint
+from ..paths import RUNS
+from ..search import SearchAgent
+from ..rollout import lookahead_values
+from ..venv import ACTOR_DIM, CRITIC_EXTRA, VecEnv
 
 
 class OracleQ(nn.Module):
@@ -45,11 +45,11 @@ class OracleQ(nn.Module):
         nn.init.zeros_(self.head.bias)
 
     def forward(self, obs: torch.Tensor, extra: torch.Tensor) -> torch.Tensor:
-        return self.head(self.trunk(torch.cat([obs, extra], dim=-1))).float()
+        return self.head(self.trunk(torch.cat([obs[:, :ACTOR_DIM], extra], dim=-1))).float()  # it does not read calls
 
 
 def load_oracle_q(path, device="cpu") -> OracleQ:
-    payload = torch.load(path, map_location=device, weights_only=False)
+    payload = torch.load(path, map_location=device, weights_only=True)
     net = OracleQ(**payload["cfg"]).to(device)
     net.load_state_dict(payload["net"])
     return net.eval()
@@ -77,7 +77,7 @@ class QSearchAgent(SearchAgent):
         self.net = net
 
     def _search(self, env: VecEnv, idx, legal, prior_action, marginals=None):
-        dev, k, g = env.device, self.k, idx.numel()
+        k, g = self.k, idx.numel()
         sim, w, dead, ess = self.belief(env, idx, marginals)
         obs, extra, _ = sim.observe()
         q = self.net(obs, extra).view(g, k, 40).transpose(1, 2)            # [G, 40, K]
@@ -182,18 +182,18 @@ def main():
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     dev = pick_device(args.device)
-    run_dir = Path(__file__).resolve().parents[1] / "runs" / args.run
+    run_dir = RUNS / args.run
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
     ckpt = run_dir / "oracle_q.pt"
 
     base, critic = load_checkpoint(args.base, dev, with_critic=True)
     net = OracleQ(critic.cfg["width"], critic.cfg["blocks"]).to(dev)
-    net.trunk.load_state_dict(critic.trunk.state_dict())  # start from what the critic knows about full deals
+    net.trunk.load_state_dict(critic.trunk.state_dict())  # (a critic without calls) start from what the critic knows about full deals
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
     start, seen = 0, 0
     if args.resume:
-        payload = torch.load(ckpt, map_location=dev, weights_only=False)
+        payload = torch.load(ckpt, map_location=dev, weights_only=True)
         net.load_state_dict(payload["net"])
         opt.load_state_dict(payload["optim"])
         start, seen = payload["iter"], payload["decisions"]
