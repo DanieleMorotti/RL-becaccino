@@ -528,7 +528,7 @@ export function chooseRlBotAction(
   }
 
   if (room.phase !== "playing" || !room.briscolaSuit) {
-    throw new Error("Il bot puo' decidere solo durante la scelta della briscola o la fase di gioco.");
+    throw new Error("Il bot può decidere solo durante la scelta della briscola o la fase di gioco.");
   }
 
   const trump = SUIT_KEYS.indexOf(room.briscolaSuit);

@@ -10,7 +10,6 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { BotDecision } from "../lib/bot/becaccinoBot";
 import {
   LocalMatchSnapshot,
   LocalPlayer,
@@ -27,23 +26,10 @@ import {
   pointsFromUnits,
 } from "../lib/gameLogic";
 import { cn } from "../lib/utils";
+import ConfirmNewMatch from "./ConfirmNewMatch";
+import { BotLevel, playedLevel, shownLevels } from "./botLevels";
 
 const CALL_WORDS = ["Busso", "Volo", "Striscio"];
-
-/** How a bot plays: "facile" = the original app's MCTS bot, "normale" = the trained network, "ricerca" = network + search. */
-export type BotLevel = "facile" | "normale" | "ricerca";
-const BOT_LEVELS: { level: BotLevel; label: string; help: string }[] = [
-  { level: "facile", label: "Facile", help: "Il bot MCTS dell'app." },
-  { level: "normale", label: "Normale", help: "La rete neurale allenata giocando contro se stessa." },
-  { level: "ricerca", label: "Ricerca", help: "La rete, che prima di giocare prova le carte su molte distribuzioni possibili. Piu' lenta, non sempre piu' forte." },
-];
-
-/** The level a bot really plays: the chosen one (default Normale), or the closest one available. */
-export function playedLevel(chosen: BotLevel | undefined, available: BotLevel[]): BotLevel {
-  const level = chosen ?? "normale";
-  if (available.includes(level)) return level;
-  return available.includes("normale") ? "normale" : "facile";
-}
 
 interface LocalGameScreenProps {
   match: LocalMatchSnapshot;
@@ -51,7 +37,7 @@ interface LocalGameScreenProps {
   botLevels: Record<string, BotLevel>;
   availableLevels: BotLevel[]; // no Normale: the network could not be loaded; Ricerca: only with its server
   currentPlayer: LocalPlayer | null;
-  lastBotDecision: BotDecision | null;
+  savedScore: string | null; // score to show before a new match replaces this one; null: nothing would be lost
   onExit: () => void;
   onNewMatch: () => void;
   onPlayCard: (card: string, callWord?: string | null) => void;
@@ -67,7 +53,7 @@ export default function LocalGameScreen({
   botLevels,
   availableLevels,
   currentPlayer,
-  lastBotDecision,
+  savedScore,
   onExit,
   onNewMatch,
   onPlayCard,
@@ -83,6 +69,7 @@ export default function LocalGameScreen({
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   const [isScoresOpen, setIsScoresOpen] = useState(false);
   const [isInfoOpen, setIsInfoOpen] = useState(false);
+  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [manualBotStepPending, setManualBotStepPending] = useState(false);
   const manualBotStepLockRef = useRef(false);
 
@@ -377,7 +364,8 @@ export default function LocalGameScreen({
                 </button>
                 <button
                   onClick={() => {
-                    onNewMatch();
+                    if (savedScore) setIsConfirmOpen(true);
+                    else onNewMatch();
                     setIsInfoOpen(false);
                   }}
                   className="rounded-xl border border-white/10 bg-emerald-800/80 px-3 py-2 text-xs font-semibold text-emerald-100"
@@ -396,7 +384,7 @@ export default function LocalGameScreen({
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <LogOut className="h-4 w-4" />
-                    Esci
+                    Esci (la partita resta salvata)
                   </span>
                 </button>
               </div>
@@ -433,7 +421,7 @@ export default function LocalGameScreen({
                       <span className="text-xs text-emerald-300">({player.team === me?.team ? "compagno" : "avversario"})</span>
                     </span>
                     <div className="flex gap-1">
-                      {BOT_LEVELS.filter(({ level }) => level !== "ricerca" || availableLevels.includes(level)).map(({ level, label, help }) => {
+                      {shownLevels(availableLevels).map(({ level, label, help }) => {
                         const disabled = !availableLevels.includes(level);
                         const active = playedLevel(botLevels[player.id], availableLevels) === level;
                         return (
@@ -458,9 +446,9 @@ export default function LocalGameScreen({
                 <p className="text-xs leading-snug text-emerald-200/80">
                   Facile: il bot MCTS dell'app. Normale: la rete neurale, che batte il bot MCTS di circa 1,6 punti a mano.
                   {availableLevels.includes("ricerca")
-                    ? " Ricerca: la rete prova le carte su molte distribuzioni possibili; piu' lenta, non sempre piu' forte."
+                    ? " Ricerca: la rete prova le carte su molte distribuzioni possibili; più lenta, non sempre più forte."
                     : ""}
-                  {availableLevels.includes("normale") ? "" : " La rete non e' disponibile: tutti i bot giocano Facile."}
+                  {availableLevels.includes("normale") ? "" : " La rete non è disponibile: tutti i bot giocano Facile."}
                 </p>
               </div>
             </div>
@@ -674,6 +662,17 @@ export default function LocalGameScreen({
         </div>
       ) : null}
 
+      {isConfirmOpen && savedScore ? (
+        <ConfirmNewMatch
+          score={savedScore}
+          onConfirm={() => {
+            setIsConfirmOpen(false);
+            onNewMatch();
+          }}
+          onCancel={() => setIsConfirmOpen(false)}
+        />
+      ) : null}
+
       {room.status === "ended" ? (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-[32px] border border-amber-400/30 bg-emerald-900 p-8 text-center shadow-2xl">
@@ -708,9 +707,6 @@ export default function LocalGameScreen({
               >
                 Torna al menu
               </button>
-            </div>
-            <div className="mt-5 text-sm text-emerald-200/85">
-              Ritorno automatico al menu tra pochi secondi.
             </div>
           </div>
         </div>

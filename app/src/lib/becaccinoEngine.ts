@@ -195,6 +195,8 @@ export function getWinningEntry(entries: TableEntry[], briscolaSuit: string) {
   return winner;
 }
 
+export const BOT_IDS = ["bot-left", "bot-top", "bot-right"];
+
 function buildPlayers(humanName: string): LocalPlayer[] {
   return [
     { id: "human", name: humanName.trim(), team: "A", hand: [], isBot: false },
@@ -278,7 +280,7 @@ export function chooseBriscola(match: LocalMatchSnapshot, playerId: string, suit
     throw new Error("La fase corrente non consente di scegliere la briscola.");
   }
   if (next.room.briscolaChooserId !== playerId) {
-    throw new Error("Non e' il turno di questo giocatore per scegliere la briscola.");
+    throw new Error("Non è il turno di questo giocatore per scegliere la briscola.");
   }
 
   next.room.briscolaSuit = suit;

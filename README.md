@@ -113,7 +113,8 @@ npm run ui
 # open http://localhost:3001
 ```
 
-Everything runs in the browser. Each bot has a level, set from **Info → Livello bot**:
+Everything runs in the browser. The bots have a level, chosen on the start page or, for each bot, from
+**Info → Livello bot**:
 - **Normale** (default): the network, which answers instantly.
 - **Facile**: the original app's MCTS bot, which the network beats by about 1.6 points per hand.
 - **Ricerca** (optional, local only): the network plus the search, about half a second per move. It

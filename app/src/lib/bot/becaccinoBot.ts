@@ -804,7 +804,7 @@ export function chooseBotAction(
   }
 
   if (room.phase !== "playing") {
-    throw new Error("Il bot puo' decidere solo durante la scelta della briscola o la fase di gioco.");
+    throw new Error("Il bot può decidere solo durante la scelta della briscola o la fase di gioco.");
   }
 
   const searchState = new BecaccinoSearchState(cloneMatch(match));
