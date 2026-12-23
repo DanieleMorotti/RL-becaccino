@@ -289,4 +289,4 @@ The training and the search are our own implementation of published ideas; no co
 - **Libraries:** [PyTorch](https://pytorch.org) and [NumPy](https://numpy.org) (BSD), [safetensors](https://github.com/huggingface/safetensors) (Apache 2.0), [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com) and [Sonner](https://sonner.emilkowal.ski) (MIT), [Lucide](https://lucide.dev) icons (ISC). Each keeps its own license.
 - **Game app:** the engine, the MCTS bot, the game screens and the card images in `app/` are adapted from [BecaccinoPWA](https://github.com/DanieleMorotti/BecaccinoPWA), an earlier project by the same author.
 
-Code and weights are licensed under **CC BY-NC 4.0** (Attribution-NonCommercial). See [`LICENSE`](LICENSE).
+Code and weights are released under the **MIT** license. See [`LICENSE`](LICENSE).
